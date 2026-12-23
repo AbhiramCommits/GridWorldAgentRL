@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -19,10 +18,14 @@ CONFIG_DIR = REPO_ROOT / "configs"
 
 
 def set_seed(seed: int) -> None:
-    """Seed Python, NumPy, and Torch (CPU + CUDA) for reproducible runs."""
+    """Seed Python, NumPy, and, when it is installed, Torch (CPU + CUDA)."""
     os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
     np.random.seed(seed)
+    try:
+        import torch
+    except ImportError:  # the environment, parser and metrics work without it
+        return
     torch.manual_seed(seed)
     # Small-model CPU training on Apple Silicon is fastest with 4 threads.
     torch.set_num_threads(int(os.environ.get("GWA_NUM_THREADS", "4")))
