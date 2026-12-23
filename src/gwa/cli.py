@@ -136,6 +136,8 @@ def cmd_train_rl(args: argparse.Namespace) -> int:
         overrides["max_steps"] = args.steps
     if args.group_size is not None:
         overrides["group_size"] = args.group_size
+    if args.tag:
+        overrides["run_tag"] = args.tag
     if overrides:
         cfg["rl"] = {**cfg.get("rl", {}), **overrides}
     summary = _call_optional("gwa.train.rl", "run", cfg, args.mode)
@@ -203,6 +205,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--mode", required=True, choices=["sparse", "dense"])
     p.add_argument("--steps", type=int, default=None, help="override rl.max_steps")
     p.add_argument("--group-size", type=int, default=None, help="override rl.group_size")
+    p.add_argument("--tag", default=None, help="suffix for this run's checkpoint and results")
     _add_common(p)
     p.set_defaults(func=cmd_train_rl)
 

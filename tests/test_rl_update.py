@@ -50,7 +50,13 @@ def _fake_episodes(monkeypatch, rewards):
             turns=[turn], terminal_reward=value,
         )
 
-    monkeypatch.setattr(rl, "run_episode", run_episode)
+    monkeypatch.setattr(
+        rl,
+        "run_episodes",
+        lambda envs, tasks, policy, cfg, seeds: [
+            run_episode(env, task, policy, cfg) for env, task in zip(envs, tasks, strict=True)
+        ],
+    )
 
 
 def test_grpo_updates_the_sft_adapter(cfg, monkeypatch):

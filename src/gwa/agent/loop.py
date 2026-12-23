@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Generator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -118,7 +119,61 @@ def run_episode(
     cfg: dict[str, Any],
     episode_seed: int | None = None,
 ) -> Trajectory:
-    """Run one full episode and return a serializable :class:`Trajectory`.
+    """Run one full episode and return a serializable :class:`Trajectory`."""
+    seed = int(episode_seed if episode_seed is not None else cfg.get("seed", 0))
+    set_seed(seed)
+    episode = _episode(env, task, policy, cfg, seed)
+    prompt = next(episode)
+    while True:
+        try:
+            prompt = episode.send(policy.act(prompt))
+        except StopIteration as stop:
+            return stop.value
+
+
+def run_episodes(
+    envs: list[CRMEnv],
+    tasks: list[Task],
+    policy: Policy,
+    cfg: dict[str, Any],
+    episode_seeds: list[int],
+) -> list[Trajectory]:
+    """Run many episodes, ``rollout.batch_size`` at a time, one model call per turn.
+
+    Sampling is seeded per batch, so an episode depends on the others in its batch.
+    With a batch size of 1, or a policy without ``act_batch``, this is ``run_episode``
+    in a loop.
+    """
+    size = int(cfg.get("rollout", {}).get("batch_size", 1))
+    jobs = list(zip(envs, tasks, episode_seeds, strict=True))
+    if size <= 1 or not hasattr(policy, "act_batch"):
+        return [run_episode(env, task, policy, cfg, seed) for env, task, seed in jobs]
+
+    results: list[Trajectory | None] = [None] * len(jobs)
+    for start in range(0, len(jobs), size):
+        batch = jobs[start : start + size]
+        set_seed(batch[0][2])
+        episodes = {
+            start + offset: _episode(env, task, policy, cfg, seed)
+            for offset, (env, task, seed) in enumerate(batch)
+        }
+        prompts = {index: next(episode) for index, episode in episodes.items()}
+        while prompts:
+            responses = policy.act_batch(list(prompts.values()))
+            waiting = {}
+            for index, response in zip(prompts, responses, strict=True):
+                try:
+                    waiting[index] = episodes[index].send(response)
+                except StopIteration as stop:
+                    results[index] = stop.value
+            prompts = waiting
+    return [traj for traj in results if traj is not None]
+
+
+def _episode(
+    env: CRMEnv, task: Task, policy: Policy, cfg: dict[str, Any], ep_seed: int
+) -> Generator[str, str, Trajectory]:
+    """One episode as a generator: yields each prompt and is sent the response.
 
     Replanning is counted when the model emits a *changed* plan on the turn
     immediately after a tool failure or malformed output. A plan that is merely
@@ -129,8 +184,6 @@ def run_episode(
     max_turns = int(
         cfg.get("rollout", {}).get("max_turns", agent_cfg.get("max_turns", 8))
     )
-    ep_seed = int(episode_seed if episode_seed is not None else cfg.get("seed", 0))
-    set_seed(ep_seed)
 
     if hasattr(policy, "bind_task"):
         policy.bind_task(task)
@@ -157,7 +210,7 @@ def run_episode(
         if env.done:
             break
         prompt = build_user_content(task.instruction, obs, history, cfg)
-        response = policy.act(prompt)
+        response = yield prompt
         parsed = parse_response(response)
         if parsed.plan:
             traj.plans.append(parsed.plan)

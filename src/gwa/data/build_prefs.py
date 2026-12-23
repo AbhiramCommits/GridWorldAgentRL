@@ -15,6 +15,7 @@ call (wrong remedy code, no-op update) and the chosen turn is the corrected call
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +71,21 @@ def _synthetic_recovery_pair(task: Task, cfg: dict[str, Any], tokenizer) -> dict
     }
 
 
+def _answers(
+    policy: Policy, turns: list[tuple[Task, list[dict[str, Any]], int]], cfg: dict[str, Any]
+) -> Iterator[tuple[tuple[Task, list[dict[str, Any]], int], str]]:
+    """The policy's answer at each scripted turn, ``rollout.batch_size`` at a time."""
+    size = int(cfg.get("rollout", {}).get("batch_size", 1))
+    for start in range(0, len(turns), size):
+        chunk = turns[start : start + size]
+        prompts = [actions[k]["prompt"] for _, actions, k in chunk]
+        if hasattr(policy, "act_batch"):
+            responses = policy.act_batch(prompts)
+        else:
+            responses = [policy.act(prompt) for prompt in prompts]
+        yield from zip(chunk, responses, strict=True)
+
+
 def build(
     cfg: dict[str, Any],
     base_policy: Policy | None = None,
@@ -98,6 +114,7 @@ def build(
     reasons: dict[str, int] = {}
     skipped_long = 0
 
+    turns: list[tuple[Task, list[dict[str, Any]], int]] = []
     for task in train:
         assert (task.family, task.seed) not in eval_pairs, f"eval task leaked: {task.task_id}"
         scripted = ScriptedPolicy()
@@ -105,52 +122,48 @@ def build(
         env = make_env_for_task(task, cfg)
         traj = run_episode(env, task, scripted, cfg, episode_seed=int(cfg.get("seed", 0)))
         if not traj.success:
-            continue
-        action_turns = [t for t in traj.turns if t.get("action")]
-        for k, turn in enumerate(action_turns):
-            if len(pairs) >= max_pairs:
-                break
-            replayed = _replay(
-                task, [ToolCall.from_dict(t["action"]) for t in action_turns[:k]], cfg
-            )
-            if replayed.done:
-                continue
-            before = replayed.last_result["progress"] if replayed.last_result else 0.0
-            response = base_policy.act(turn["prompt"])
-            parsed = parse_response(response)
-            reason = None
-            if parsed.malformed or parsed.action is None:
-                reason = "malformed"
-            else:
-                _, _, _, _, info = replayed.step(parsed.action)
-                if not info["tool_ok"]:
-                    reason = "invalid_tool_action"
-                elif turn["action"]["tool"] in MUTATING_TOOLS and info["progress"] <= before:
-                    # The scripted change advances the task here and this call does not.
-                    reason = "no_progress"
-                # Otherwise it is a valid lookup or a useful change, not a worse answer.
-            if reason is None:
-                continue
-            prompt = render_prefix(tokenizer, turn["prompt"])
-            rec = {
-                "prompt": prompt,
-                "chosen": turn["response"].strip(),
-                "rejected": response.strip() or "(empty response)",
-                "task_id": task.task_id,
-                "family": task.family,
-                "turn": int(turn["turn"]),
-                "reason": reason,
-            }
-            n_tokens = len(
-                tokenizer(prompt + rec["chosen"], add_special_tokens=False)["input_ids"]
-            )
-            if n_tokens > max_tokens:
-                skipped_long += 1
-                continue
-            pairs.append(rec)
-            reasons[reason] = reasons.get(reason, 0) + 1
+            raise RuntimeError(f"the scripted solver failed on {task.task_id}")
+        actions = [t for t in traj.turns if t.get("action")]
+        turns.extend((task, actions, k) for k in range(len(actions)))
+
+    for (task, actions, k), response in _answers(base_policy, turns, cfg):
         if len(pairs) >= max_pairs:
             break
+        turn = actions[k]
+        replayed = _replay(task, [ToolCall.from_dict(t["action"]) for t in actions[:k]], cfg)
+        if replayed.done:
+            continue
+        before = replayed.last_result["progress"] if replayed.last_result else 0.0
+        parsed = parse_response(response)
+        reason = None
+        if parsed.malformed or parsed.action is None:
+            reason = "malformed"
+        else:
+            _, _, _, _, info = replayed.step(parsed.action)
+            if not info["tool_ok"]:
+                reason = "invalid_tool_action"
+            elif turn["action"]["tool"] in MUTATING_TOOLS and info["progress"] <= before:
+                # The scripted change advances the task here and this call does not.
+                reason = "no_progress"
+            # Otherwise it is a valid lookup or a useful change, not a worse answer.
+        if reason is None:
+            continue
+        prompt = render_prefix(tokenizer, turn["prompt"])
+        rec = {
+            "prompt": prompt,
+            "chosen": turn["response"].strip(),
+            "rejected": response.strip() or "(empty response)",
+            "task_id": task.task_id,
+            "family": task.family,
+            "turn": int(turn["turn"]),
+            "reason": reason,
+        }
+        n_tokens = len(tokenizer(prompt + rec["chosen"], add_special_tokens=False)["input_ids"])
+        if n_tokens > max_tokens:
+            skipped_long += 1
+            continue
+        pairs.append(rec)
+        reasons[reason] = reasons.get(reason, 0) + 1
 
     for task in train:
         if len(pairs) >= max_pairs:

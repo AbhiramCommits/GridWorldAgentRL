@@ -24,8 +24,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..agent.loop import run_episode
-from ..agent.policies import HFPolicy
+from ..agent.loop import run_episodes
+from ..agent.policies import HFPolicy, policy_adapter_path
 from ..agent.prompt import build_user_content
 from ..env.reward import episode_return
 from ..env.tasks import Task, load_tasks
@@ -34,7 +34,9 @@ from ..rollout import make_env_for_task
 from ..utils import REPO_ROOT, ensure_parent, mean, run_metadata, set_seed, write_json
 from .common import (
     adapter_dir,
+    adapter_sha256,
     count_trainable_params,
+    device_args,
     load_base_model,
     load_tokenizer,
     make_lora_config,
@@ -109,12 +111,17 @@ def make_rollout_func(cfg: dict[str, Any], mode: str, task_by_prompt: dict[str, 
         tool_call_counts: list[float] = []
         term_rewards: list[float] = []
 
-        for prompt in prompts:
+        tasks = [_task_from_prompt(prompt, task_by_prompt) for prompt in prompts]
+        seeds = []
+        for _ in prompts:
             counter["n"] += 1
-            task = _task_from_prompt(prompt, task_by_prompt)
-            env = make_env_for_task(task, cfg, reward_mode=mode)
-            episode_seed = int(cfg.get("seed", 0)) + counter["n"] * 13 + int(trainer.state.global_step)
-            traj = run_episode(env, task, policy, cfg, episode_seed=episode_seed)
+            seeds.append(
+                int(cfg.get("seed", 0)) + counter["n"] * 13 + int(trainer.state.global_step)
+            )
+        envs = [make_env_for_task(task, cfg, reward_mode=mode) for task in tasks]
+        for prompt, traj in zip(
+            prompts, run_episodes(envs, tasks, policy, cfg, seeds), strict=True
+        ):
             ret = episode_return(mode, traj.rewards, traj.terminal_reward)
 
             # Optimise the final model turn: its prompt contains the full history.
@@ -202,6 +209,7 @@ def make_env_reward_fn(mode: str, group_size: int = 1):
         success: list[float] | None = None,
         turns: list[float] | None = None,
         terminal_reward: list[float] | None = None,
+        tool_calls: list[float] | None = None,
         log_metric=None,
         **kwargs,
     ) -> list[float]:
@@ -210,6 +218,7 @@ def make_env_reward_fn(mode: str, group_size: int = 1):
         if log_metric is not None:
             log_metric(f"env/{mode}_success_rate", mean(success or [0.0]))
             log_metric(f"env/{mode}_mean_turns", mean(turns or [0.0]))
+            log_metric(f"env/{mode}_env_steps", sum(tool_calls or [0.0]))
             log_metric(f"env/{mode}_mean_terminal_reward", mean(terminal_reward or [0.0]))
             for name, value in group_stats(episode_reward, group_size).items():
                 log_metric(f"env/{mode}_group_{name}", value)
@@ -269,8 +278,9 @@ def run(cfg: dict[str, Any], mode: str) -> dict[str, Any]:
         peft_config = make_lora_config(cfg, "sft", base)
 
     dataset, task_by_prompt = _load_rl_dataset(cfg)
-    out_key = f"output_dir_{mode}"
-    out_dir = Path(cfg.get("rl", {}).get(out_key, f"checkpoints/rl_{mode}"))
+    tag = str(rl_cfg.get("run_tag") or "")
+    run_name = f"rl_{mode}_{tag}" if tag else f"rl_{mode}"
+    out_dir = Path(str(policy_adapter_path(run_name, cfg)))
     if not out_dir.is_absolute():
         out_dir = REPO_ROOT / out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -291,8 +301,7 @@ def run(cfg: dict[str, Any], mode: str) -> dict[str, Any]:
         report_to="none",
         seed=int(cfg.get("seed", 0)),
         data_seed=int(cfg.get("seed", 0)),
-        use_cpu=str(cfg.get("model", {}).get("device", "cpu")) == "cpu",
-        bf16=False,
+        **device_args(cfg),
         fp16=False,
         gradient_checkpointing=False,
         dataloader_pin_memory=False,
@@ -322,14 +331,19 @@ def run(cfg: dict[str, Any], mode: str) -> dict[str, Any]:
     trainer.save_model(str(out_dir))
     tokenizer.save_pretrained(str(out_dir))
 
-    curve_path = ensure_parent(f"{cfg.get('out_dir', 'results')}/rl_{mode}_curve.jsonl")
+    curve_path = ensure_parent(f"{cfg.get('out_dir', 'results')}/{run_name}_curve.jsonl")
     curve: list[dict[str, Any]] = []
+    env_steps = 0.0
+    interval = int(rl_cfg.get("logging_steps", 1))
     for entry in trainer.state.log_history:
         if "reward" not in entry and "kl" not in entry:
             continue
+        # Metrics are averaged over the logging interval.
+        env_steps += float(entry[f"env/{mode}_env_steps"]) * interval
         curve.append(
             {
                 "step": int(entry.get("step", len(curve) + 1)),
+                "env_steps": env_steps,
                 "mean_reward": float(entry.get("reward", 0.0) or 0.0),
                 "mean_kl": float(entry.get("kl", 0.0) or 0.0),
                 "success_rate": float(entry.get(f"env/{mode}_success_rate", 0.0) or 0.0),
@@ -365,6 +379,8 @@ def run(cfg: dict[str, Any], mode: str) -> dict[str, Any]:
 
     log = {
         "mode": mode,
+        "run": run_name,
+        "seed": int(cfg.get("seed", 0)),
         "trainer": "trl.GRPOTrainer",
         "final_loss": float(getattr(result, "training_loss", 0.0) or 0.0),
         "steps": int(trainer.state.global_step),
@@ -384,6 +400,7 @@ def run(cfg: dict[str, Any], mode: str) -> dict[str, Any]:
         "zero_advantage_fraction": mean(r["zero_advantage_fraction"] for r in curve),
         "learned_nothing": no_signal or change == 0.0,
         "output_dir": str(out_dir),
+        "adapter_sha256": adapter_sha256(out_dir),
         "config": {
             "max_steps": args.max_steps,
             "batch_size": args.per_device_train_batch_size,
@@ -396,5 +413,5 @@ def run(cfg: dict[str, Any], mode: str) -> dict[str, Any]:
         "metadata": run_metadata(cfg),
     }
     write_json(out_dir / "train_log.json", log)
-    write_json(f"{cfg.get('out_dir', 'results')}/rl_{mode}_train.json", log)
+    write_json(f"{cfg.get('out_dir', 'results')}/{run_name}_train.json", log)
     return log

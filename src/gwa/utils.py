@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import random
 import subprocess
 from collections.abc import Iterable
@@ -90,6 +91,20 @@ def git_commit_hash(short: bool = True) -> str:
         return "unknown"
 
 
+def _relative(path: str | None) -> str | None:
+    if path and REPO_ROOT in Path(path).parents:
+        return str(Path(path).relative_to(REPO_ROOT))
+    return path
+
+
+def _device_name(device: str) -> str:
+    if device.startswith("cuda"):
+        import torch
+
+        return torch.cuda.get_device_name(device)
+    return f"{platform.system()} {platform.machine()} CPU"
+
+
 def run_metadata(cfg: dict[str, Any], **extra: Any) -> dict[str, Any]:
     """Standard provenance block attached to every result artifact."""
     meta = {
@@ -97,7 +112,8 @@ def run_metadata(cfg: dict[str, Any], **extra: Any) -> dict[str, Any]:
         "seed": cfg.get("seed"),
         "model_id": cfg.get("model", {}).get("id"),
         "git_commit": git_commit_hash(),
-        "config_path": cfg.get("config_path"),
+        "config_path": _relative(cfg.get("config_path")),
+        "device": _device_name(str(cfg.get("model", {}).get("device", "cpu"))),
     }
     meta.update(extra)
     return meta

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 from typing import Any
@@ -59,7 +60,7 @@ def load_tokenizer(cfg: dict[str, Any]):
 def load_base_model(cfg: dict[str, Any], tokenizer):
     from transformers import AutoModelForCausalLM
 
-    dtype = torch.float32
+    dtype = getattr(torch, str(cfg.get("model", {}).get("dtype", "float32")))
     errors = []
     for candidate in _candidate_ids(cfg):
         try:
@@ -78,6 +79,18 @@ def load_base_model(cfg: dict[str, Any], tokenizer):
         "could not load the model (pass --allow-fallback to substitute a tiny one): "
         + " | ".join(errors)
     )
+
+
+def device_args(cfg: dict[str, Any]) -> dict[str, bool]:
+    """Trainer arguments that follow from ``model.device`` and ``model.dtype``."""
+    model_cfg = cfg.get("model", {})
+    cpu = str(model_cfg.get("device", "cpu")) == "cpu"
+    return {"use_cpu": cpu, "bf16": not cpu and model_cfg.get("dtype") == "bfloat16"}
+
+
+def adapter_sha256(directory: Path) -> str:
+    """Hash of the saved adapter weights, to tie results to a checkpoint."""
+    return hashlib.sha256((directory / "adapter_model.safetensors").read_bytes()).hexdigest()
 
 
 def render_prefix(tokenizer, user_content: str) -> str:

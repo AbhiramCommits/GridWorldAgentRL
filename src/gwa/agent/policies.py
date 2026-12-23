@@ -175,8 +175,10 @@ class HFPolicy:
         local_tiny_if_unavailable: bool = True,
         local_tiny_dir: str = "assets/tiny_model",
         allow_fallback: bool = False,
+        dtype: str = "float32",
     ):
         self.name = name
+        self.dtype = dtype
         self.allow_fallback = allow_fallback
         self.model_id = model_id
         self.adapter_path = str(adapter_path) if adapter_path else None
@@ -209,7 +211,7 @@ class HFPolicy:
             try:
                 tokenizer = AutoTokenizer.from_pretrained(candidate)
                 model = AutoModelForCausalLM.from_pretrained(
-                    candidate, dtype=torch.float32
+                    candidate, dtype=getattr(torch, self.dtype)
                 )
                 self.tokenizer, self.model, self.loaded_from = tokenizer, model, candidate
                 break
@@ -267,36 +269,46 @@ class HFPolicy:
         return f"{SYSTEM_PROMPT}\n\nUSER:\n{prompt}\n\nASSISTANT:\n"
 
     def act(self, prompt: str) -> str:
+        return self.act_batch([prompt])[0]
+
+    def act_batch(self, prompts: list[str]) -> list[str]:
+        """One response per prompt, generated together."""
         self._ensure_loaded()
         import torch
         from transformers import StoppingCriteriaList
 
         try:
-            text = self._render(prompt)
-            inputs = self.tokenizer(text, return_tensors="pt", add_special_tokens=False)
-            inputs = {k: v.to(self.device) for k, v in inputs.items()}
+            self.tokenizer.padding_side = "left"
+            inputs = self.tokenizer(
+                [self._render(prompt) for prompt in prompts],
+                return_tensors="pt",
+                add_special_tokens=False,
+                padding=True,
+            )
+            ids = inputs["input_ids"].to(self.device)
             do_sample = self.temperature > 0
             gen_kwargs: dict[str, Any] = {
+                "attention_mask": inputs["attention_mask"].to(self.device),
                 "max_new_tokens": self.max_new_tokens,
                 "do_sample": do_sample,
                 "pad_token_id": self.tokenizer.pad_token_id,
                 "eos_token_id": self.tokenizer.eos_token_id,
                 "repetition_penalty": self.repetition_penalty,
                 "stopping_criteria": StoppingCriteriaList(
-                    [_StopCriteria(self.tokenizer, inputs["input_ids"].shape[1])]
+                    [_StopCriteria(self.tokenizer, ids.shape[1])]
                 ),
             }
             if do_sample:
                 gen_kwargs.update(temperature=self.temperature, top_p=self.top_p)
             with torch.inference_mode():
-                output = self.model.generate(**inputs, **gen_kwargs)
-            new_tokens = output[0, inputs["input_ids"].shape[1] :]
-            return self.tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
+                output = self.model.generate(input_ids=ids, **gen_kwargs)
+            texts = self.tokenizer.batch_decode(output[:, ids.shape[1] :], skip_special_tokens=True)
+            return [text.strip() for text in texts]
         except Exception as exc:
             if not self.allow_fallback:
                 raise
             logger.warning("generation failed: %s", exc)
-            return ""
+            return [""] * len(prompts)
 
     def bind_task(self, task: Task) -> None:
         return None
@@ -354,26 +366,34 @@ def _build_local_tiny_model(directory: Path):
 
 
 class _StopCriteria:
-    """Stop after a complete ACTION JSON or a FINISH line, to bound CPU generation."""
+    """Stop each row after a complete ACTION object or a finished FINISH line."""
 
     def __init__(self, tokenizer, prompt_len: int):
         self.tokenizer = tokenizer
         self.prompt_len = prompt_len
-        self.seen_action = False
-        self.seen_finish = False
 
-    def __call__(self, input_ids, scores, **kwargs) -> bool:
-        # Decode only a small tail: full-sequence decoding at every step dominates CPU time.
-        tail = self.tokenizer.decode(input_ids[0, -12:], skip_special_tokens=True)
-        if "ACTION:" in tail:
-            self.seen_action = True
-        if "FINISH:" in tail:
-            self.seen_finish = True
-        if self.seen_action and "}" in tail:
-            return True
-        if self.seen_finish and "\n" in tail:
-            return True
-        return False
+    def __call__(self, input_ids, scores, **kwargs):
+        import torch
+
+        # Only a closing brace or a newline can complete a turn, so decode the whole
+        # turn just for the rows whose last token has one.
+        last = self.tokenizer.batch_decode(input_ids[:, -1:])
+        done = [
+            ("}" in token or "\n" in token)
+            and _turn_complete(
+                self.tokenizer.decode(row[self.prompt_len :], skip_special_tokens=True)
+            )
+            for token, row in zip(last, input_ids, strict=True)
+        ]
+        return torch.tensor(done, device=input_ids.device)
+
+
+def _turn_complete(text: str) -> bool:
+    _, action, call = text.partition("ACTION:")
+    if action:
+        return _balanced(call)
+    _, finish, summary = text.partition("FINISH:")
+    return bool(finish) and "\n" in summary.lstrip()
 
 
 def _balanced(text: str) -> bool:
@@ -453,24 +473,31 @@ class VLLMPolicy:
             self.fallback.bind_task(task)
 
     def act(self, prompt: str) -> str:
+        return self.act_batch([prompt])[0]
+
+    def act_batch(self, prompts: list[str]) -> list[str]:
         if self.fallback is not None:
-            return self.fallback.act(prompt)
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
+            return self.fallback.act_batch(prompts)
+        texts = [
+            self.tokenizer.apply_chat_template(
+                [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            for prompt in prompts
         ]
-        text = self.tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
-        )
         params = self._SamplingParams(
             max_tokens=self.max_new_tokens,
             temperature=self.temperature,
             top_p=self.top_p,
         )
         outputs = self.llm.generate(
-            [text], params, use_tqdm=False, lora_request=self.lora_request
+            texts, params, use_tqdm=False, lora_request=self.lora_request
         )
-        return outputs[0].outputs[0].text.strip()
+        return [output.outputs[0].text.strip() for output in outputs]
 
 
 # ---------------------------------------------------------------------------
@@ -483,7 +510,11 @@ def policy_adapter_path(name: str, cfg: dict[str, Any]) -> str | None:
         "rl_sparse": cfg.get("rl", {}).get("output_dir_sparse", "checkpoints/rl_sparse"),
         "rl_dense": cfg.get("rl", {}).get("output_dir_dense", "checkpoints/rl_dense"),
     }
-    return mapping.get(name)
+    if name in mapping:
+        return mapping[name]
+    # rl_dense_s1 is the run of RL/dense trained with --tag s1.
+    base, _, tag = name.rpartition("_")
+    return f"{mapping[base]}_{tag}" if base.startswith("rl_") and base in mapping else None
 
 
 def build_policy(
@@ -513,6 +544,7 @@ def build_policy(
             local_tiny_if_unavailable=bool(model_cfg.get("local_tiny_if_unavailable", True)),
             local_tiny_dir=str(model_cfg.get("local_tiny_dir", "assets/tiny_model")),
             allow_fallback=bool(cfg.get("allow_fallback", False)),
+            dtype=str(model_cfg.get("dtype", "float32")),
         )
         model_id = str(model_cfg.get("id", "HuggingFaceTB/SmolLM2-135M-Instruct"))
         if backend == "vllm":
