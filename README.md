@@ -120,6 +120,13 @@ records what was loaded. `docker build -t gridworldagentrl .` builds a CPU image
 
 ## What I learned
 
-- TODO
-- TODO
-- TODO
+- **Training that runs is not the same as training that learns.** My first GRPO runs finished without errors, but the adapter
+  was frozen, so the RL results were just SFT results. I now check that the weights change and stop if there is no reward signal.
+- **RL is not a guaranteed upgrade over SFT.** SFT solved 74% of the held-out tasks, and neither reward type improved on that. In
+  28% to 53% of the groups every rollout earned the same reward, so GRPO had nothing to learn from there.
+- **One seed would have misled me.** My dense-reward runs scored 77%, 62% and 73%. With only the first, I could have claimed that
+  dense rewards help.
+- **One wrong token can break RL.** Training on an end token the model had not sampled pushed KL to 1e9. I fixed it and repeated
+  the affected runs.
+- **I need to test my checks on a known-good policy.** My audit flagged 27% of the scripted solver's episodes as spam, because it
+  counted a correct retry on a locked ticket. After the fix it flags none.
