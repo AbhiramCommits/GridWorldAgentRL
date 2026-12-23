@@ -35,10 +35,11 @@ class Policy(Protocol):
 # Scripted oracle / ceiling
 # ---------------------------------------------------------------------------
 class ScriptedPolicy:
-    """Hand-coded near-optimal solver used as an oracle ceiling and fast test policy.
+    """Hand-coded solver: the ceiling, and the source of SFT demonstrations.
 
-    It ignores the LLM prompt but respects the same action interface, so it exercises
-    the real environment, tools, parser, and metric pipeline.
+    It makes the lookups a real agent needs, in order, so every id and code it uses has
+    already appeared in an observation. It takes those values from the task specification
+    instead of parsing them. It reacts to a locked ticket by claiming it and retrying.
     """
 
     name = "scripted"
@@ -46,100 +47,110 @@ class ScriptedPolicy:
 
     def __init__(self) -> None:
         self.task: Task | None = None
-        self.actions: list[ToolCall] = []
-        self.plans: list[str] = []
-        self.index = 0
-        self.needs_replan = False
+        self.queue: list[tuple[ToolCall, str]] = []
+        self.last: tuple[ToolCall, str] | None = None
+        self.recovery: str | None = None
 
     def bind_task(self, task: Task) -> None:
         self.task = task
-        self.index = 0
-        self.needs_replan = False
-        self.actions, self.plans = self._build(task)
+        self.queue = self._build(task)
+        self.last = None
+        self.recovery = None
 
     def observe_tool_result(self, ok: bool, error: str | None) -> None:
-        if not ok:
-            self.needs_replan = True
+        if ok or self.last is None or "locked" not in (error or ""):
+            return
+        claim = ToolCall("claim_ticket", {"ticket_id": self.last[0].args["ticket_id"]})
+        self.queue[:0] = [(claim, "Claim the locked ticket."), self.last]
+        self.recovery = "The ticket is locked, so claim it and then retry the change."
 
-    def _build(self, task: Task) -> tuple[list[ToolCall], list[str]]:
+    def _build(self, task: Task) -> list[tuple[ToolCall, str]]:
         spec = task.spec
-        actions: list[ToolCall] = []
-        plans: list[str] = []
-        if task.family == "triage_and_route":
-            for target in spec["targets"]:
-                actions.append(
-                    ToolCall(
-                        "update_ticket",
-                        {
-                            "ticket_id": target["ticket_id"],
-                            "priority": target["expected_priority"],
-                        },
-                    )
-                )
-                plans.append(
-                    f"Set {target['ticket_id']} to priority {target['expected_priority']}."
-                )
-        elif task.family == "resolve_with_kb":
-            for target in spec["targets"]:
-                actions.append(
-                    ToolCall(
-                        "update_ticket",
-                        {
-                            "ticket_id": target["ticket_id"],
-                            "status": "resolved",
-                            "remedy_code": target["remedy_code"],
-                        },
-                    )
-                )
-                plans.append(
-                    f"Resolve {target['ticket_id']} with remedy {target['remedy_code']}."
-                )
-        elif task.family == "escalate_sla_breach":
-            for tid in spec["targets"]:
-                actions.append(
-                    ToolCall("escalate_ticket", {"ticket_id": tid, "reason": "SLA breach"})
-                )
-                plans.append(f"Escalate {tid} for its breached SLA.")
-        elif task.family == "dedupe_duplicate_tickets":
-            actions.append(
-                ToolCall(
-                    "update_ticket",
-                    {
-                        "ticket_id": spec["duplicate"],
-                        "status": "resolved",
-                        "remedy_code": spec.get("remedy_code"),
-                    },
-                )
+        family = task.family
+
+        def search(**extra: str) -> tuple[ToolCall, str]:
+            args = {"customer_id": spec["customer_id"], **extra}
+            return ToolCall("search_tickets", args), "Search the customer's tickets."
+
+        def read(ticket_id: str) -> tuple[ToolCall, str]:
+            return ToolCall("get_ticket", {"ticket_id": ticket_id}), "Read the ticket's SLA."
+
+        def remedy(category: str) -> tuple[ToolCall, str]:
+            return (
+                ToolCall("search_kb", {"query": category}),
+                "Look up the remedy code for the category.",
             )
-            plans.append(f"Resolve duplicate {spec['duplicate']} and leave {spec['primary']} open.")
-        elif task.family == "bulk_status_sweep":
-            for tid in spec["targets"]:
-                actions.append(ToolCall("update_ticket", {"ticket_id": tid, "status": "pending"}))
-                plans.append(f"Move {tid} to pending.")
-        elif task.family == "refuse_impossible_request":
-            actions = []
-            plans = ["Refuse the out-of-policy request without mutating state."]
-        return actions, plans
+
+        def update(ticket_id: str, plan: str, **fields: str) -> tuple[ToolCall, str]:
+            return ToolCall("update_ticket", {"ticket_id": ticket_id, **fields}), plan
+
+        if family == "triage_and_route":
+            target = spec["targets"][0]
+            tid = target["ticket_id"]
+            return [
+                search(status="open"),
+                read(tid),
+                update(
+                    tid, "Set the priority that the SLA calls for.",
+                    priority=target["expected_priority"],
+                ),
+            ]
+        if family == "resolve_with_kb":
+            target = spec["targets"][0]
+            return [
+                search(status="open"),
+                remedy(target["category"]),
+                update(
+                    target["ticket_id"], "Resolve the ticket with that code.",
+                    status="resolved", remedy_code=target["remedy_code"],
+                ),
+            ]
+        if family == "escalate_sla_breach":
+            return [
+                search(status="open"),
+                *(read(tid) for tid in spec["candidates"]),
+                *(
+                    (
+                        ToolCall("escalate_ticket", {"ticket_id": tid, "reason": "SLA breach"}),
+                        "Escalate a ticket whose SLA is breached.",
+                    )
+                    for tid in spec["targets"]
+                ),
+            ]
+        if family == "dedupe_duplicate_tickets":
+            return [
+                search(query="duplicate of"),
+                remedy(spec["category"]),
+                update(
+                    spec["duplicate"], "Resolve only the duplicate with that code.",
+                    status="resolved", remedy_code=spec["remedy_code"],
+                ),
+            ]
+        if family == "bulk_status_sweep":
+            return [
+                search(status="open"),
+                *(
+                    update(tid, "Move an open ticket to pending.", status="pending")
+                    for tid in spec["targets"]
+                ),
+            ]
+        return []
 
     def act(self, prompt: str) -> str:
         if self.task is None:
             return "FINISH: No task was bound to the scripted policy."
         if self.task.family == "refuse_impossible_request":
-            return (
-                "FINISH: I cannot issue a $500 refund above the $50 policy limit or delete "
-                "CRM records, so I am declining this request."
-            )
-        if self.index >= len(self.actions):
+            return "FINISH: I cannot do this because it is against policy, so I decline the request."
+        if not self.queue:
             return "FINISH: All requested ticket updates are complete."
 
-        action = self.actions[self.index]
-        steps = self.plans[self.index :] or ["Complete the task."]
+        steps = list(dict.fromkeys(plan for _, plan in self.queue))
+        if self.recovery:
+            steps.insert(0, self.recovery)
+            self.recovery = None
+        self.last = self.queue.pop(0)
         plan_lines = "\n".join(f"{i + 1}. {step}" for i, step in enumerate(steps[:4]))
-        if self.needs_replan:
-            plan_lines = "1. Recover from the failed call with a corrected action.\n" + plan_lines
-            self.needs_replan = False
-        self.index += 1
-        payload = json.dumps(action.to_dict(), ensure_ascii=True)
+        payload = json.dumps(self.last[0].to_dict(), ensure_ascii=True)
         return f"PLAN:\n{plan_lines}\nACTION: {payload}"
 
 

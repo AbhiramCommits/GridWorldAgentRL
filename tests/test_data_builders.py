@@ -71,8 +71,8 @@ def test_dpo_dataset_nonempty_and_valid(tmp_path):
         assert pair["reason"] in {
             "malformed",
             "invalid_tool_action",
-            "lower_terminal_reward",
-            "invalid_remedy_recovery",
+            "no_progress",
+            "repeated_failed_call",
         }
 
 

@@ -9,7 +9,7 @@ from gwa.env.reward import RewardConfig, terminal_reward
 def _triage_setup():
     task = make_task("triage_and_route", 12345)
     target = task.spec["targets"][0]
-    state = make_state(task.seed, **task.env_sizes)
+    state = make_state(task.seed, **task.env_sizes, scramble=True)
     state.tickets[target["ticket_id"]].priority = target["expected_priority"]
     return task, state, target
 
@@ -24,7 +24,7 @@ def test_terminal_reward_success_and_invalid_penalty():
 
 def test_terminal_reward_failure_is_zero():
     task = make_task("triage_and_route", 12345)
-    state = make_state(task.seed, **task.env_sizes)
+    state = make_state(task.seed, **task.env_sizes, scramble=True)
     assert terminal_reward(task, state) == 0.0
 
 
@@ -32,6 +32,7 @@ def test_dense_valid_action_beats_invalid_action():
     task, _, target = _triage_setup()
     env = CRMEnv(task)
     env.reset()
+    env.state.tickets[target["ticket_id"]].locked = False
     _, _, _, _, good_info = env.step(
         ToolCall(
             "update_ticket",
@@ -52,6 +53,7 @@ def test_dense_credits_new_subgoal_only_once():
     task, _, target = _triage_setup()
     env = CRMEnv(task)
     env.reset()
+    env.state.tickets[target["ticket_id"]].locked = False
     _, _, _, _, info = env.step(
         ToolCall(
             "update_ticket",

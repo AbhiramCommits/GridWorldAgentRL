@@ -11,7 +11,7 @@ from typing import Any
 from gymnasium import spaces
 
 from .reward import RewardConfig, dense_reward, task_progress, terminal_reward
-from .state import CATEGORY_REMEDY, CRMState, make_state
+from .state import CRMState, make_state
 from .tasks import DEFAULT_ENV_SIZES, Task
 from .tools import TOOL_NAMES, ToolCall, execute_tool
 
@@ -64,6 +64,7 @@ class CRMEnv:
             n_customers=int(self.env_sizes.get("n_customers", 8)),
             n_tickets=int(self.env_sizes.get("n_tickets", 20)),
             n_articles=int(self.env_sizes.get("n_articles", 10)),
+            scramble=True,
         )
         self.turn = 0
         self.done = False
@@ -100,7 +101,7 @@ class CRMEnv:
             "error": result.error,
             "progress": float(progress),
             "prev_progress": float(self._prev_progress),
-            "invalid_action": not result.ok,
+            "invalid_action": not result.ok and not result.unforeseeable,
             "result": result.to_dict(),
             "success": bool(ok),
             "subgoals": flags,
@@ -147,25 +148,14 @@ class CRMEnv:
         elif self.history:
             lines.append("LAST: (none)")
 
-        visible = [t for t in self.state.sorted_tickets() if t.status != "resolved"]
-        hidden = len(self.state.tickets) - len(visible)
-        lines.append(f"TICKETS ({len(visible)} active, {hidden} resolved hidden):")
-        for t in visible[:6]:
-            lines.append(
-                f"{t.ticket_id}|{t.customer_id}|{t.status}|{t.priority}|{t.category}|"
-                f"SLA{t.sla_hours_remaining}h|{_clip(t.text, 40)}"
-            )
-        if len(visible) > 6:
-            lines.append(f"... {len(visible) - 6} more active tickets (use search_tickets)")
-
-        kb = ", ".join(f"{c}->{CATEGORY_REMEDY[c]}" for c in sorted(CATEGORY_REMEDY))
-        lines.append(f"KB REMEDY CODES: {kb}")
-        if self.history:
-            recent = self.history[-2:]
-            lines.append("RECENT CALLS:")
-            for h in recent:
-                status = "ok" if h["ok"] else f"error={h['error']}"
-                lines.append(f"  step{h['turn']} {h['tool']} -> {status}")
+        # Tickets and remedy codes are never listed here: the agent has to look them up,
+        # and this log is its only memory of what earlier calls returned.
+        if len(self.history) > 1:
+            lines.append("EARLIER CALLS:")
+            for h in self.history[:-1]:
+                outcome = h["payload"] if h["ok"] else f"error={h['error']}"
+                args = " ".join(f"{key}={value}" for key, value in h["args"].items())
+                lines.append(_clip(f"{h['turn']}. {h['tool']} {args} -> {outcome}", 260))
         if self.state.finish_summary:
             lines.append(f"FINISHED: {_clip(self.state.finish_summary, 200)}")
         return "\n".join(lines)
@@ -202,7 +192,7 @@ def _clip(text: str, n: int) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
-def _compact_payload(payload: Any, max_items: int = 4) -> str:
+def _compact_payload(payload: Any, max_items: int = 5) -> str:
     """Compact, token-cheap rendering of a tool payload for observations."""
     if payload is None:
         return "null"
@@ -223,6 +213,8 @@ def _compact_payload(payload: Any, max_items: int = 4) -> str:
         keep = {}
         for key in (
             "ticket_id",
+            "claimed",
+            "customer_id",
             "status",
             "priority",
             "category",

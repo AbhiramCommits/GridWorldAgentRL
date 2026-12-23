@@ -21,7 +21,8 @@ env:
   n_customers: 8
   n_tickets: 20
   n_articles: 10
-  max_steps: 8
+  # The longest generated task needs 8 calls.
+  max_steps: 10
   reward_mode: dense
 
 reward:
@@ -47,6 +48,7 @@ data:
   sft_out: data/sft.jsonl
   prefs_out: data/prefs.jsonl
   prefs_n_tasks: 18
+  prefs_max_pairs: 32
 
 sft:
   max_steps: 40
@@ -86,7 +88,7 @@ rl:
   temperature: 0.9
   top_p: 0.95
   max_new_tokens: 96
-  max_turns: 6
+  max_turns: 12
   train_tasks: 8
   logging_steps: 1
   output_dir_sparse: checkpoints/rl_sparse
@@ -96,7 +98,7 @@ rl:
   init_from_sft: true
 
 eval:
-  max_turns: 6
+  max_turns: 12
   max_new_tokens: 96
   temperature: 0.2
   top_p: 0.95
@@ -105,7 +107,7 @@ eval:
 
 rollout:
   n_per_task: 1
-  max_turns: 6
+  max_turns: 12
 
 profiles:
   smoke:
@@ -124,9 +126,9 @@ profiles:
       max_steps: 6
       group_size: 2
       train_tasks: 8
-      max_turns: 6
+      max_turns: 12
     eval:
-      max_turns: 6
+      max_turns: 12
   default:
     data:
       n_train: 18

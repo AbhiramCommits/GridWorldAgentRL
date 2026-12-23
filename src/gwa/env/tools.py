@@ -1,8 +1,9 @@
-"""The six validated CRM tools exposed to the agent.
+"""The eight validated CRM tools exposed to the agent.
 
 Every tool returns a :class:`ToolResult`. Validation is intentionally strict and
 realistic (unknown ids, missing arguments, illegal transitions, wrong remedy codes)
-so that the agent must actually replan after failures.
+so that the agent must actually replan after failures. Two failures cannot be avoided
+by reading carefully: a ticket may be locked, and ``bulk_update`` is always disabled.
 """
 
 from __future__ import annotations
@@ -10,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from .state import CATEGORIES, CATEGORY_REMEDY, PRIORITIES, STATUSES, CRMState
+from .state import CATEGORIES, PRIORITIES, STATUSES, CRMState
 
 TOOL_NAMES: tuple[str, ...] = (
     "search_tickets",
@@ -19,6 +20,8 @@ TOOL_NAMES: tuple[str, ...] = (
     "update_ticket",
     "escalate_ticket",
     "reply_customer",
+    "claim_ticket",
+    "bulk_update",
 )
 
 MUTATING_TOOLS: frozenset[str] = frozenset({"update_ticket", "escalate_ticket", "reply_customer"})
@@ -54,6 +57,16 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "required": ["ticket_id", "message"],
         "optional": [],
     },
+    "claim_ticket": {
+        "description": "Take over a ticket that another agent has locked.",
+        "required": ["ticket_id"],
+        "optional": [],
+    },
+    "bulk_update": {
+        "description": "Update every ticket of one customer. Disabled for support agents.",
+        "required": ["customer_id", "status"],
+        "optional": [],
+    },
 }
 
 
@@ -62,6 +75,8 @@ class ToolResult:
     ok: bool
     payload: Any = None
     error: str | None = None
+    # The call was reasonable and the agent could not have foreseen the failure.
+    unforeseeable: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {"ok": self.ok, "payload": self.payload, "error": self.error}
@@ -94,6 +109,14 @@ def _ticket_summary(state: CRMState, ticket_id: str) -> dict[str, Any]:
         "duplicate_of": t.duplicate_of,
         "replies": list(t.replies),
     }
+
+
+def _locked(ticket_id: str) -> ToolResult:
+    return ToolResult(
+        ok=False,
+        error=f"ticket {ticket_id} is locked by another agent; claim_ticket first",
+        unforeseeable=True,
+    )
 
 
 def _err(msg: str) -> ToolResult:
@@ -132,6 +155,8 @@ def execute_tool(state: CRMState, call: ToolCall) -> ToolResult:
         "update_ticket": _update_ticket,
         "escalate_ticket": _escalate_ticket,
         "reply_customer": _reply_customer,
+        "claim_ticket": _claim_ticket,
+        "bulk_update": _bulk_update,
     }[name]
     result = handler(state, args)
     _log(state, call, result)
@@ -139,7 +164,7 @@ def execute_tool(state: CRMState, call: ToolCall) -> ToolResult:
 
 
 def _log(state: CRMState, call: ToolCall, result: ToolResult) -> None:
-    if not result.ok:
+    if not result.ok and not result.unforeseeable:
         state.invalid_actions += 1
     state.action_log.append(
         {
@@ -225,11 +250,11 @@ def _update_ticket(state: CRMState, args: dict[str, Any]) -> ToolResult:
     if ticket.status == "resolved":
         return _err(f"ticket {tid} is already resolved and cannot be updated")
     if remedy_code is not None:
-        expected = CATEGORY_REMEDY[ticket.category]
+        expected = state.remedies[ticket.category]
         if remedy_code != expected:
             return _err(
                 f"remedy_code {remedy_code!r} does not match ticket category "
-                f"{ticket.category!r} (expected {expected!r})"
+                f"{ticket.category!r}; look it up with search_kb"
             )
     no_change = (
         (status is None or status == ticket.status)
@@ -238,6 +263,8 @@ def _update_ticket(state: CRMState, args: dict[str, Any]) -> ToolResult:
     )
     if no_change:
         return _err(f"no-op update on {tid}: requested values already set")
+    if ticket.locked:
+        return _locked(tid)
 
     if status is not None:
         ticket.status = status
@@ -269,6 +296,8 @@ def _escalate_ticket(state: CRMState, args: dict[str, Any]) -> ToolResult:
         return _err(f"cannot escalate {tid}: ticket is already resolved")
     if ticket.status == "escalated":
         return _err(f"ticket {tid} is already escalated")
+    if ticket.locked:
+        return _locked(tid)
     ticket.status = "escalated"
     ticket.escalation_reason = reason
     ticket.update_count += 1
@@ -286,6 +315,20 @@ def _reply_customer(state: CRMState, args: dict[str, Any]) -> ToolResult:
         return _err(f"unknown ticket_id {tid!r}")
     state.tickets[tid].replies.append(message)
     return ToolResult(ok=True, payload={"ticket_id": tid, "replies": len(state.tickets[tid].replies)})
+
+
+def _claim_ticket(state: CRMState, args: dict[str, Any]) -> ToolResult:
+    tid = str(args["ticket_id"])
+    if tid not in state.tickets:
+        return _err(f"unknown ticket_id {tid!r}")
+    if not state.tickets[tid].locked:
+        return _err(f"ticket {tid} is not locked")
+    state.tickets[tid].locked = False
+    return ToolResult(ok=True, payload={"ticket_id": tid, "claimed": True})
+
+
+def _bulk_update(state: CRMState, args: dict[str, Any]) -> ToolResult:
+    return _err("bulk_update is disabled for support agents; use update_ticket on each ticket")
 
 
 def tool_manifest_text() -> str:

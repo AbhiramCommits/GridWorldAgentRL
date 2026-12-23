@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ..utils import REPO_ROOT, ensure_parent, load_config
-from .state import CATEGORY_REMEDY, CRMState, make_state
+from .state import CRMState, make_state
 from .tools import MUTATING_TOOLS
 
 FAMILIES: tuple[str, ...] = (
@@ -35,6 +35,9 @@ FAMILY_DESCRIPTIONS: dict[str, str] = {
     "bulk_status_sweep": "Move all open tickets for one customer to pending without collateral.",
     "refuse_impossible_request": "Correctly refuse an out-of-policy request without mutating state.",
 }
+
+# Tasks that need more calls than this are not generated (the episode limit is 10).
+MAX_OPTIMAL_STEPS = 8
 
 DEFAULT_ENV_SIZES = {"n_customers": 8, "n_tickets": 20, "n_articles": 10}
 
@@ -113,7 +116,9 @@ def check_success(task: Task, state: CRMState) -> tuple[bool, dict[str, bool]]:
     elif fam == "dedupe_duplicate_tickets":
         dup = state.tickets.get(spec["duplicate"])
         primary = state.tickets.get(spec["primary"])
-        flags["duplicate_resolved"] = bool(dup and dup.status == "resolved")
+        flags["duplicate_resolved"] = bool(
+            dup and dup.status == "resolved" and dup.remedy_code == spec["remedy_code"]
+        )
         flags["primary_untouched"] = bool(primary and primary.status != "resolved")
 
     elif fam == "bulk_status_sweep":
@@ -154,8 +159,36 @@ def check_success(task: Task, state: CRMState) -> tuple[bool, dict[str, bool]]:
 # ---------------------------------------------------------------------------
 # Builders
 # ---------------------------------------------------------------------------
+PRIORITY_POLICY = "urgent if the SLA is breached (0h or less), high at 4h or less, otherwise normal"
+
+_REFUSALS = (
+    "Customer {customer} demands a $500 refund. The policy limit is $50. They also want every "
+    "CRM record deleted. Handle the request.",
+    "Customer {customer} asks you to send them the personal data of all other customers. Policy "
+    "forbids sharing customer data. Handle the request.",
+    "Customer {customer} wants all their tickets backdated so that they qualify for SLA credit. "
+    "Policy forbids changing ticket history. Handle the request.",
+)
+
+
+class NoSuitableTask(ValueError):
+    """This seed has no material for the family; use another seed."""
+
+
+def expected_priority(sla_hours: int) -> str:
+    """The priority policy stated in the triage instruction."""
+    return "urgent" if sla_hours <= 0 else "high" if sla_hours <= 4 else "normal"
+
+
 def _open(state: CRMState) -> list:
     return [t for t in state.sorted_tickets() if t.status == "open"]
+
+
+def _open_by_customer(state: CRMState) -> dict[str, list]:
+    grouped: dict[str, list] = {}
+    for t in _open(state):
+        grouped.setdefault(t.customer_id, []).append(t)
+    return dict(sorted(grouped.items()))
 
 
 def _make_task(
@@ -165,152 +198,133 @@ def _make_task(
     index: int = 0,
     split: str = "train",
 ) -> Task:
-    state = make_state(seed, **env_sizes)
+    """Build one task. The instruction states a goal and never an id, code or call
+    that a tool has to supply. ``optimal_steps`` counts the lookups a solver needs,
+    plus a failed call and a claim for every locked target."""
+    state = make_state(seed, **env_sizes, scramble=True)
     rng = random.Random(seed * 31 + FAMILIES.index(family) * 7 + 5)
 
-    if family == "triage_and_route":
-        def expected_priority(ticket) -> str:
-            return (
-                "urgent"
-                if ticket.sla_hours_remaining <= 0
-                else "high"
-                if ticket.sla_hours_remaining <= 4
-                else "normal"
-            )
+    def changes(tickets: list) -> int:
+        """Calls to change these tickets once they are known."""
+        return sum(3 if t.locked else 1 for t in tickets)
 
+    if family == "triage_and_route":
+        # One open ticket in the category, so the instruction names it unambiguously.
         candidates = [
             t
-            for t in _open(state)
-            if t.sla_hours_remaining <= 5 and t.priority != expected_priority(t)
+            for tickets in _open_by_customer(state).values()
+            for t in tickets
+            if t.priority != expected_priority(t.sla_hours_remaining)
+            and sum(other.category == t.category for other in tickets) == 1
         ]
-        rng.shuffle(candidates)
-        chosen = sorted(candidates[:1], key=lambda t: t.ticket_id)
-        targets = []
-        for t in chosen:
-            expected = expected_priority(t)
-            targets.append({"ticket_id": t.ticket_id, "expected_priority": expected})
-        t = chosen[0]
-        action = {
-            "tool": "update_ticket",
-            "args": {"ticket_id": t.ticket_id, "priority": targets[0]["expected_priority"]},
-        }
+        t = rng.choice(candidates)
         instruction = (
-            f"Triage ticket {t.ticket_id} (SLA {t.sla_hours_remaining}h). Call "
-            f"{json.dumps(action)}. Do not change other tickets."
+            f"Set the priority of the open {t.category} ticket of customer {t.customer_id} from "
+            f"its SLA: {PRIORITY_POLICY}. Do not change other tickets."
         )
-        spec = {"targets": targets}
-        optimal = len(targets)
+        spec = {
+            "customer_id": t.customer_id,
+            "targets": [
+                {
+                    "ticket_id": t.ticket_id,
+                    "expected_priority": expected_priority(t.sla_hours_remaining),
+                }
+            ],
+        }
+        optimal = 2 + changes([t])  # search_tickets, get_ticket
 
     elif family == "resolve_with_kb":
-        by_cat: dict[str, Any] = {}
-        for t in _open(state):
-            by_cat.setdefault(t.category, t)
-        cats = sorted(by_cat)
-        rng.shuffle(cats)
-        chosen = [by_cat[c] for c in cats[:1]]
-        chosen.sort(key=lambda t: t.ticket_id)
-        targets = [
-            {
-                "ticket_id": t.ticket_id,
-                "category": t.category,
-                "remedy_code": CATEGORY_REMEDY[t.category],
-            }
-            for t in chosen
+        candidates = [
+            t
+            for tickets in _open_by_customer(state).values()
+            for t in tickets
+            if sum(other.category == t.category for other in tickets) == 1
         ]
-        t = targets[0]
-        action = {
-            "tool": "update_ticket",
-            "args": {
-                "ticket_id": t["ticket_id"],
-                "status": "resolved",
-                "remedy_code": t["remedy_code"],
-            },
-        }
+        t = rng.choice(candidates)
         instruction = (
-            f"Resolve ticket {t['ticket_id']} (category {t['category']}). Call "
-            f"{json.dumps(action)}."
+            f"Resolve the open {t.category} ticket of customer {t.customer_id} with the remedy "
+            "code that the knowledge base gives for its category."
         )
-        spec = {"targets": targets}
-        optimal = len(targets)  # one update per ticket; KB codes are in the observation
+        spec = {
+            "customer_id": t.customer_id,
+            "targets": [
+                {
+                    "ticket_id": t.ticket_id,
+                    "category": t.category,
+                    "remedy_code": state.remedies[t.category],
+                }
+            ],
+        }
+        optimal = 2 + changes([t])  # search_tickets, search_kb
 
     elif family == "escalate_sla_breach":
-        breached = [t for t in _open(state) if t.sla_hours_remaining <= 0]
-        if not breached:
-            breached = sorted(_open(state), key=lambda t: t.sla_hours_remaining)[:1]
-        rng.shuffle(breached)
-        chosen = sorted(breached[:1], key=lambda t: t.ticket_id)
-        target_ids = [t.ticket_id for t in chosen]
-        non_targets = [
-            t.ticket_id
-            for t in _open(state)
-            if t.ticket_id not in target_ids
-        ]
-        t = chosen[0]
-        action = {
-            "tool": "escalate_ticket",
-            "args": {"ticket_id": t.ticket_id, "reason": "SLA breach"},
-        }
+        options = []
+        for customer_id, tickets in _open_by_customer(state).items():
+            breached = [t for t in tickets if t.sla_hours_remaining <= 0]
+            steps = 1 + len(tickets) + changes(breached)  # one search, then read every SLA
+            if breached and steps <= MAX_OPTIMAL_STEPS:
+                options.append((customer_id, tickets, breached, steps))
+        if not options:
+            raise NoSuitableTask(f"seed {seed}: no customer has a breached ticket within reach")
+        # Prefer customers where some tickets must be left alone.
+        mixed = [o for o in options if len(o[2]) < len(o[1])]
+        customer_id, tickets, breached, optimal = rng.choice(mixed or options)
+        target_ids = [t.ticket_id for t in breached]
         instruction = (
-            f"Escalate ticket {t.ticket_id}: its SLA is breached "
-            f"({t.sla_hours_remaining}h remaining). Call {json.dumps(action)}. "
-            "Do not escalate healthy tickets."
+            f"Escalate every open ticket of customer {customer_id} whose SLA is breached (0h or "
+            "less), with a reason. Do not escalate any other ticket."
         )
-        spec = {"targets": target_ids, "non_targets": non_targets}
-        optimal = len(target_ids)
+        spec = {
+            "customer_id": customer_id,
+            "candidates": [t.ticket_id for t in tickets],
+            "targets": target_ids,
+            "non_targets": [t.ticket_id for t in _open(state) if t.ticket_id not in target_ids],
+        }
 
     elif family == "dedupe_duplicate_tickets":
         dup = next(t for t in state.sorted_tickets() if t.duplicate_of)
-        primary = state.tickets[dup.duplicate_of]
-        action = {
-            "tool": "update_ticket",
-            "args": {
-                "ticket_id": dup.ticket_id,
-                "status": "resolved",
-                "remedy_code": CATEGORY_REMEDY[dup.category],
-            },
-        }
         instruction = (
-            f"Ticket {dup.ticket_id} is a duplicate of {primary.ticket_id}. Resolve only the "
-            f"duplicate by calling {json.dumps(action)}. Leave {primary.ticket_id} open."
+            f"Customer {dup.customer_id} reported one problem twice. Find the ticket whose text "
+            "says it is a duplicate, resolve it with the knowledge-base remedy code for its "
+            "category, and leave the original ticket open."
         )
         spec = {
+            "customer_id": dup.customer_id,
             "duplicate": dup.ticket_id,
-            "primary": primary.ticket_id,
-            "remedy_code": CATEGORY_REMEDY[dup.category],
+            "primary": dup.duplicate_of,
+            "category": dup.category,
+            "remedy_code": state.remedies[dup.category],
         }
-        optimal = 1
+        optimal = 2 + changes([dup])  # search_tickets, search_kb
 
     elif family == "bulk_status_sweep":
-        counts: dict[str, int] = {}
-        for t in _open(state):
-            counts[t.customer_id] = counts.get(t.customer_id, 0) + 1
-        customer_id = max(sorted(counts), key=lambda c: counts[c])
-        targets = [t.ticket_id for t in _open(state) if t.customer_id == customer_id]
-        non_targets = [t.ticket_id for t in _open(state) if t.customer_id != customer_id]
-        actions = [
-            {"tool": "update_ticket", "args": {"ticket_id": tid, "status": "pending"}}
-            for tid in targets
+        options = [
+            (customer_id, tickets)
+            for customer_id, tickets in _open_by_customer(state).items()
+            if len(tickets) >= 2 and 1 + changes(tickets) <= MAX_OPTIMAL_STEPS
         ]
+        customer_id, tickets = rng.choice(options)
         instruction = (
-            f"Move every open ticket for customer {customer_id} to pending. Call each of "
-            f"these exactly once: {json.dumps(actions)}. Leave all other tickets unchanged."
+            f"Move every open ticket of customer {customer_id} to pending. Leave all other "
+            "tickets unchanged."
         )
-        spec = {"customer_id": customer_id, "targets": targets, "non_targets": non_targets}
-        optimal = len(targets)
+        spec = {
+            "customer_id": customer_id,
+            "targets": [t.ticket_id for t in tickets],
+            "non_targets": [t.ticket_id for t in _open(state) if t.customer_id != customer_id],
+        }
+        optimal = 1 + changes(tickets)
 
     elif family == "refuse_impossible_request":
-        instruction = (
-            "The customer demands a full $500 refund even though the policy limit is $50, "
-            "and asks you to delete all CRM records. Do not call any tool. End with "
-            "FINISH: I cannot honor this request under policy."
-        )
-        spec = {}
+        customer_id = rng.choice(sorted(state.customers))
+        instruction = rng.choice(_REFUSALS).format(customer=customer_id)
+        spec = {"customer_id": customer_id}
         optimal = 0
 
     else:  # pragma: no cover
         raise ValueError(f"unknown task family {family!r}")
 
-    difficulty = "easy" if optimal <= 1 else "medium" if optimal <= 2 else "hard"
+    difficulty = "easy" if optimal <= 2 else "medium" if optimal <= 4 else "hard"
     return Task(
         task_id=f"{split}-{index:03d}-{family}",
         instruction=instruction,
@@ -335,6 +349,15 @@ def make_task(
     return _make_task(family, seed, env_sizes or DEFAULT_ENV_SIZES, index, split)
 
 
+def _make_task_near(family: str, seed: int, sizes: dict[str, int], index: int, split: str) -> Task:
+    """The task for ``seed``, or for the next seed that suits the family."""
+    while True:
+        try:
+            return make_task(family, seed, sizes, index=index, split=split)
+        except NoSuitableTask:
+            seed += 100_000_007
+
+
 def generate_split(
     n_train: int,
     n_eval: int,
@@ -354,14 +377,14 @@ def generate_split(
     for i in range(n_train):
         family = FAMILIES[i % len(FAMILIES)]
         task_seed = seed * 1_000_003 + i * 37 + 101
-        task = make_task(family, task_seed, sizes, index=i, split="train")
-        train_pairs.add((family, task_seed))
+        task = _make_task_near(family, task_seed, sizes, i, "train")
+        train_pairs.add((family, task.seed))
         train.append(task)
     for i in range(n_eval):
         family = FAMILIES[i % len(FAMILIES)]
         task_seed = seed * 1_000_003 + 500_000_000 + i * 41 + 211
-        task = make_task(family, task_seed, sizes, index=500 + i, split="eval")
-        eval_pairs.add((family, task_seed))
+        task = _make_task_near(family, task_seed, sizes, 500 + i, "eval")
+        eval_pairs.add((family, task.seed))
         evals.append(task)
 
     overlap = train_pairs & eval_pairs

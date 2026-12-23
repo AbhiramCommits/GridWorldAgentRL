@@ -4,8 +4,9 @@ Pair construction rule (also written into the JSONL header and prefs_meta.json):
 
     chosen   = the scripted (near-optimal) turn from a successful TRAIN trajectory;
     rejected = a base-policy sample at the same prompt, kept only when it is
-               malformed, performs an invalid tool call, or makes no new subgoal
-               progress (i.e. obtains lower terminal reward than the chosen turn).
+               malformed, performs an invalid tool call, or makes no subgoal
+               progress where the scripted turn makes a change. Any valid lookup
+               is acceptable while the scripted turn is itself a lookup.
 
 A few synthetic recovery pairs are added where the rejected turn is a real invalid
 call (wrong remedy code, no-op update) and the chosen turn is the corrected call.
@@ -22,15 +23,17 @@ from ..agent.parser import parse_response
 from ..agent.policies import Policy, ScriptedPolicy, build_policy
 from ..agent.prompt import build_user_content
 from ..env.tasks import Task, load_tasks
-from ..env.tools import ToolCall
+from ..env.tools import MUTATING_TOOLS, ToolCall
 from ..rollout import make_env_for_task
 from ..train.common import load_tokenizer, render_prefix
 from ..utils import REPO_ROOT, ensure_parent, run_metadata, write_json
+from .build_sft import failed_change
 
 CONSTRUCTION_RULE = (
     "chosen = scripted turn from a successful TRAIN trajectory at this prompt; "
     "rejected = base-policy sample at the same prompt kept only if malformed, "
-    "invalid tool call, or zero new subgoal progress. Synthetic recovery pairs "
+    "an invalid tool call, or a call without subgoal progress where the scripted turn "
+    "makes a change. Synthetic recovery pairs "
     "use a real invalid call as rejected and the corrected call as chosen. "
     "No EVAL task seed is used."
 )
@@ -47,50 +50,23 @@ def _replay(task: Task, actions: list[ToolCall], cfg: dict[str, Any]):
 
 
 def _synthetic_recovery_pair(task: Task, cfg: dict[str, Any], tokenizer) -> dict[str, Any] | None:
-    if task.family != "resolve_with_kb":
+    failed = failed_change(task, cfg)
+    if failed is None:
         return None
-    policy = ScriptedPolicy()
-    policy.bind_task(task)
-    if not policy.actions:
-        return None
-    correct = policy.actions[0]
-    env = make_env_for_task(task, cfg)
-    env.reset()
-    bad = ToolCall(
-        "update_ticket",
-        {
-            "ticket_id": correct.args["ticket_id"],
-            "status": "resolved",
-            "remedy_code": "WRONG_REMEDY",
-        },
-    )
-    _, _, _, _, info = env.step(bad)
-    if info["tool_ok"]:
-        return None
-    history = [
-        {
-            "turn": 1,
-            "assistant": "ACTION: " + json.dumps(bad.to_dict()),
-            "tool": bad.tool,
-            "ok": False,
-            "error": info["error"],
-        }
-    ]
+    env, history, bad, correct = failed
     prompt = build_user_content(task.instruction, env.render_text(), history, cfg)
-    chosen = (
-        "PLAN:\n1. The remedy code did not match the ticket category.\n"
-        "2. Retry with the exact KB remedy code.\n"
-        "ACTION: " + json.dumps(correct.to_dict())
-    )
-    rejected = "ACTION: " + json.dumps(bad.to_dict())
     return {
         "prompt": render_prefix(tokenizer, prompt),
-        "chosen": chosen,
-        "rejected": rejected,
+        "chosen": (
+            "PLAN:\n1. The previous call failed; correct the argument named in the error.\n"
+            "2. Retry the change with the right value.\n"
+            "ACTION: " + json.dumps(correct.to_dict())
+        ),
+        "rejected": "ACTION: " + json.dumps(bad.to_dict()),
         "task_id": task.task_id,
         "family": task.family,
-        "turn": 1,
-        "reason": "invalid_remedy_recovery",
+        "turn": env.turn + 1,
+        "reason": "repeated_failed_call",
     }
 
 
@@ -98,9 +74,10 @@ def build(
     cfg: dict[str, Any],
     base_policy: Policy | None = None,
     tokenizer=None,
-    max_pairs: int = 32,
+    max_pairs: int | None = None,
 ) -> dict[str, Any]:
     data_cfg = cfg.get("data", {})
+    max_pairs = int(max_pairs or data_cfg.get("prefs_max_pairs", 32))
     train_path = REPO_ROOT / data_cfg.get("tasks_train", "data/tasks_train.jsonl")
     eval_path = REPO_ROOT / data_cfg.get("tasks_eval", "data/tasks_eval.jsonl")
     if not train_path.exists():
@@ -130,10 +107,12 @@ def build(
         if not traj.success:
             continue
         action_turns = [t for t in traj.turns if t.get("action")]
-        for k, turn in enumerate(action_turns[:2]):
+        for k, turn in enumerate(action_turns):
             if len(pairs) >= max_pairs:
                 break
-            replayed = _replay(task, scripted.actions[:k], cfg)
+            replayed = _replay(
+                task, [ToolCall.from_dict(t["action"]) for t in action_turns[:k]], cfg
+            )
             if replayed.done:
                 continue
             before = replayed.last_result["progress"] if replayed.last_result else 0.0
@@ -146,10 +125,10 @@ def build(
                 _, _, _, _, info = replayed.step(parsed.action)
                 if not info["tool_ok"]:
                     reason = "invalid_tool_action"
-                elif info["progress"] <= before:
-                    reason = "lower_terminal_reward"
-                else:
-                    reason = None  # the base action actually improved the state
+                elif turn["action"]["tool"] in MUTATING_TOOLS and info["progress"] <= before:
+                    # The scripted change advances the task here and this call does not.
+                    reason = "no_progress"
+                # Otherwise it is a valid lookup or a useful change, not a worse answer.
             if reason is None:
                 continue
             prompt = render_prefix(tokenizer, turn["prompt"])
@@ -173,7 +152,7 @@ def build(
         if len(pairs) >= max_pairs:
             break
 
-    for task in train[:6]:
+    for task in train:
         if len(pairs) >= max_pairs:
             break
         rec = _synthetic_recovery_pair(task, cfg, tokenizer)

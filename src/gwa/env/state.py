@@ -25,6 +25,9 @@ CATEGORY_REMEDY: dict[str, str] = {
     "refund": "APPROVE_REFUND",
 }
 
+MAX_OPEN_PER_CUSTOMER = 3
+LOCKED_FRACTION = 0.3
+
 CATEGORY_TITLE: dict[str, str] = {
     "billing": "Duplicate charge refund",
     "technical": "Cache reset for dashboard errors",
@@ -92,6 +95,8 @@ class Ticket:
     replies: list[str] = field(default_factory=list)
     duplicate_of: str | None = None
     update_count: int = 0
+    # Held by another agent. Updates fail until it is claimed; only the failure shows it.
+    locked: bool = False
 
 
 @dataclass
@@ -114,6 +119,7 @@ class CRMState:
     invalid_actions: int = 0
     finish_summary: str | None = None
     current_turn: int = 0
+    remedies: dict[str, str] = field(default_factory=lambda: dict(CATEGORY_REMEDY))
 
     # ---- helpers ---------------------------------------------------------
     def ticket(self, ticket_id: str) -> Ticket:
@@ -153,12 +159,18 @@ def make_state(
     n_customers: int = 8,
     n_tickets: int = 20,
     n_articles: int = 10,
+    scramble: bool = False,
 ) -> CRMState:
     """Build a deterministic synthetic CRM from ``seed``.
 
     The first tickets are structured so every task family has solvable material:
     breached-SLA tickets, a duplicate pair for one customer, and a resolved ticket
     that must reject further writes. The remaining tickets are seeded random.
+
+    ``scramble`` is what the tasks use, so that nothing can be memorised across seeds:
+    it permutes ticket and customer ids, gives every remedy code a seeded number, and
+    varies the duplicated problem. It also limits every customer to three open tickets
+    and locks some tickets.
     """
     if n_customers < 3:
         raise ValueError("n_customers must be >= 3")
@@ -267,9 +279,58 @@ def make_state(
             duplicate_of=spec.get("duplicate_of"),
         )
 
-    return CRMState(
+    state = CRMState(
         seed=seed,
         customers=customers,
         tickets=tickets,
         articles=articles,
     )
+    if scramble:
+        _scramble(state, random.Random(seed ^ 0x5EED))
+    return state
+
+
+def _scramble(state: CRMState, rng: random.Random) -> None:
+    for duplicate in [t for t in state.tickets.values() if t.duplicate_of]:
+        primary = state.tickets[duplicate.duplicate_of]
+        category = rng.choice(CATEGORIES)
+        problem = rng.choice(TICKET_TEMPLATES[category]).format(n=rng.randrange(5000, 6000))
+        primary.category = duplicate.category = category
+        primary.text = problem
+        duplicate.text = f"Duplicate of {primary.ticket_id}: {problem}"
+
+    state.remedies = {
+        category: f"{code}_{rng.randrange(100, 1000)}" for category, code in CATEGORY_REMEDY.items()
+    }
+    for article in state.articles:
+        code = state.remedies[article.category]
+        article.body = article.body.replace(article.remedy_code, code)
+        article.remedy_code = code
+    open_per_customer: dict[str, int] = {}
+    for t in state.sorted_tickets():
+        if t.status != "open":
+            continue
+        open_per_customer[t.customer_id] = open_per_customer.get(t.customer_id, 0) + 1
+        if open_per_customer[t.customer_id] > MAX_OPEN_PER_CUSTOMER:
+            t.status = "resolved"
+
+    def permutation(keys: list[str]) -> dict[str, str]:
+        shuffled = list(keys)
+        rng.shuffle(shuffled)
+        return dict(zip(keys, shuffled, strict=True))
+
+    customer_ids = permutation(list(state.customers))
+    ticket_ids = permutation(list(state.tickets))
+    for customer in state.customers.values():
+        customer.customer_id = customer_ids[customer.customer_id]
+    state.customers = {c.customer_id: c for c in state.customers.values()}
+    for t in state.tickets.values():
+        if t.duplicate_of:
+            t.text = t.text.replace(t.duplicate_of, ticket_ids[t.duplicate_of])
+            t.duplicate_of = ticket_ids[t.duplicate_of]
+        t.ticket_id = ticket_ids[t.ticket_id]
+        t.customer_id = customer_ids[t.customer_id]
+        t.locked = rng.random() < LOCKED_FRACTION
+        if t.status == "resolved":
+            t.remedy_code = state.remedies[t.category]
+    state.tickets = {t.ticket_id: t for t in state.tickets.values()}
