@@ -18,7 +18,7 @@ def _read_curve(path: Path) -> list[dict[str, Any]]:
 
 def _ablation_table(results: Path, profile: str) -> str:
     lines = [
-        "| Shaping | Final mean reward | Final success rate | Final mean KL | Steps | Reward collapsed |",
+        "| Shaping | Final mean reward | Final success rate | Final mean KL | Steps | Learned nothing |",
         "|---|---|---|---|---|---|",
     ]
     for mode in ("sparse", "dense"):
@@ -29,7 +29,7 @@ def _ablation_table(results: Path, profile: str) -> str:
             f"| {mode} | {last.get('mean_reward', log.get('final_mean_reward', 0.0)):.3f} | "
             f"{last.get('success_rate', 0.0):.3f} | "
             f"{last.get('mean_kl', log.get('final_mean_kl', 0.0)):.6f} | "
-            f"{log.get('steps', 0)} | {log.get('reward_collapsed')} |"
+            f"{log.get('steps', 0)} | {log.get('learned_nothing')} |"
         )
     lines.append("")
     return "\n".join(lines)

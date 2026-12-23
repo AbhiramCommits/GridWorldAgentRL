@@ -30,6 +30,8 @@ profiles:
       batch_size: 2
       train_tasks: 4
       max_turns: 4
+      # The CI model has random weights and never succeeds, so no group has a signal.
+      allow_zero_advantage: true
     eval:
       max_turns: 4
       n_bootstrap: 500

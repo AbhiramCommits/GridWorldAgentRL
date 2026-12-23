@@ -44,6 +44,7 @@ class Trajectory:
     error: str | None = None
     optimal_steps: int = 0
     subgoals: dict[str, bool] = field(default_factory=dict)
+    loaded_from: str | None = None
 
     @property
     def actual_tool_calls(self) -> int:
@@ -76,6 +77,7 @@ class Trajectory:
             "error": self.error,
             "optimal_steps": self.optimal_steps,
             "subgoals": self.subgoals,
+            "loaded_from": self.loaded_from,
         }
 
     def to_json(self) -> str:
@@ -261,6 +263,9 @@ def run_episode(
     ok, subgoals = env.success()
     traj.success = bool(ok)
     traj.subgoals = subgoals
+    # Set after acting: Hugging Face policies load their weights on the first turn.
+    source = getattr(policy, "fallback", None) or policy
+    traj.loaded_from = getattr(source, "loaded_from", None)
     traj.terminal_reward = float(env.final_terminal_reward())
     traj.dense_return = float(episode_return("dense", traj.rewards, traj.terminal_reward))
     traj.finish_summary = env.state.finish_summary if env.state else None

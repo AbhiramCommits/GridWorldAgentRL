@@ -28,6 +28,11 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--backend", default="hf", choices=["hf", "vllm"], help="rollout backend")
     parser.add_argument("--config", default=None, help="config YAML (default: configs/smoke.yaml)")
     parser.add_argument("--out", default="results", help="output directory (default: results)")
+    parser.add_argument(
+        "--allow-fallback",
+        action="store_true",
+        help="substitute the base or a tiny model when an adapter, model or vLLM is missing",
+    )
 
 
 def _cfg(args: argparse.Namespace) -> dict[str, Any]:
@@ -36,6 +41,8 @@ def _cfg(args: argparse.Namespace) -> dict[str, Any]:
         overrides["seed"] = args.seed
     if getattr(args, "backend", None) is not None:
         overrides.setdefault("backend", args.backend)
+    if getattr(args, "allow_fallback", False):
+        overrides["allow_fallback"] = True
     cfg = load_config(
         profile=getattr(args, "profile", None),
         path=getattr(args, "config", None) or "configs/smoke.yaml",

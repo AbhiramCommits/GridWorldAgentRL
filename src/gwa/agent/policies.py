@@ -1,7 +1,7 @@
 """Policy backends: scripted oracle, Hugging Face, and optional vLLM.
 
-vLLM is never a hard dependency. ``VLLMPolicy`` imports it lazily and falls back to
-``HFPolicy`` with a warning when the extra is not installed.
+vLLM is optional and imported lazily. A missing adapter, model or vLLM install is an
+error unless ``allow_fallback`` is set.
 """
 
 from __future__ import annotations
@@ -11,9 +11,6 @@ import logging
 import os
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
-
-import torch
-from transformers import StoppingCriteria, StoppingCriteriaList
 
 from ..env.tasks import Task
 from ..env.tools import ToolCall
@@ -45,6 +42,7 @@ class ScriptedPolicy:
     """
 
     name = "scripted"
+    loaded_from = "scripted solver (no model)"
 
     def __init__(self) -> None:
         self.task: Task | None = None
@@ -165,8 +163,10 @@ class HFPolicy:
         fallback_id: str = "sshleifer/tiny-gpt2",
         local_tiny_if_unavailable: bool = True,
         local_tiny_dir: str = "assets/tiny_model",
+        allow_fallback: bool = False,
     ):
         self.name = name
+        self.allow_fallback = allow_fallback
         self.model_id = model_id
         self.adapter_path = str(adapter_path) if adapter_path else None
         self.max_new_tokens = int(max_new_tokens)
@@ -187,10 +187,14 @@ class HFPolicy:
     def _ensure_loaded(self) -> None:
         if self.model is not None:
             return
+        import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
+        candidates = [self.model_id]
+        if self.allow_fallback:
+            candidates.append(self.fallback_id)
         errors: list[str] = []
-        for candidate in (self.model_id, self.fallback_id):
+        for candidate in candidates:
             try:
                 tokenizer = AutoTokenizer.from_pretrained(candidate)
                 model = AutoModelForCausalLM.from_pretrained(
@@ -202,8 +206,11 @@ class HFPolicy:
                 errors.append(f"{candidate}: {type(exc).__name__}: {exc}")
                 logger.warning("could not load %s (%s)", candidate, exc)
         if self.model is None:
-            if not self.local_tiny_if_unavailable:
-                raise RuntimeError("no model available: " + " | ".join(errors))
+            if not (self.allow_fallback and self.local_tiny_if_unavailable):
+                raise RuntimeError(
+                    "could not load the model (pass --allow-fallback to substitute a tiny one): "
+                    + " | ".join(errors)
+                )
             logger.warning("building a local randomly-initialized tiny GPT-2 model")
             self.tokenizer, self.model = _build_local_tiny_model(self.local_tiny_dir)
             self.loaded_from = str(self.local_tiny_dir)
@@ -224,11 +231,16 @@ class HFPolicy:
                 self.model = PeftModel.from_pretrained(self.model, str(adapter))
                 self.model.eval()
                 self.loaded_from = f"{self.loaded_from}+{adapter}"
-            else:
+            elif self.allow_fallback:
                 logger.warning(
-                    "adapter %s not found for policy %s; evaluating the base model instead",
+                    "adapter %s not found for policy %s; using the base model instead",
                     adapter,
                     self.name,
+                )
+            else:
+                raise FileNotFoundError(
+                    f"adapter {adapter} not found for policy {self.name!r}; train it first, or "
+                    "pass --allow-fallback to use the base model"
                 )
 
     # -- generation ----------------------------------------------------
@@ -244,8 +256,11 @@ class HFPolicy:
         return f"{SYSTEM_PROMPT}\n\nUSER:\n{prompt}\n\nASSISTANT:\n"
 
     def act(self, prompt: str) -> str:
+        self._ensure_loaded()
+        import torch
+        from transformers import StoppingCriteriaList
+
         try:
-            self._ensure_loaded()
             text = self._render(prompt)
             inputs = self.tokenizer(text, return_tensors="pt", add_special_tokens=False)
             inputs = {k: v.to(self.device) for k, v in inputs.items()}
@@ -266,7 +281,9 @@ class HFPolicy:
                 output = self.model.generate(**inputs, **gen_kwargs)
             new_tokens = output[0, inputs["input_ids"].shape[1] :]
             return self.tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
-        except Exception as exc:  # a policy failure must not crash a whole benchmark
+        except Exception as exc:
+            if not self.allow_fallback:
+                raise
             logger.warning("generation failed: %s", exc)
             return ""
 
@@ -325,11 +342,10 @@ def _build_local_tiny_model(directory: Path):
     return fast, model
 
 
-class _StopCriteria(StoppingCriteria):
+class _StopCriteria:
     """Stop after a complete ACTION JSON or a FINISH line, to bound CPU generation."""
 
     def __init__(self, tokenizer, prompt_len: int):
-        super().__init__()
         self.tokenizer = tokenizer
         self.prompt_len = prompt_len
         self.seen_action = False
@@ -377,11 +393,17 @@ def _balanced(text: str) -> bool:
 # Optional vLLM backend
 # ---------------------------------------------------------------------------
 class VLLMPolicy:
-    """vLLM generation when available, otherwise a warned fallback to HFPolicy."""
+    """vLLM generation. Falls back to HFPolicy only when ``allow_fallback`` is set."""
 
     def __init__(self, model_id: str, adapter_path: str | Path | None = None, **kwargs: Any):
         self.name = kwargs.pop("name", "vllm")
         self.fallback: HFPolicy | None = None
+        allow_fallback = bool(kwargs.get("allow_fallback", False))
+        if adapter_path and not (REPO_ROOT / adapter_path).exists() and not allow_fallback:
+            raise FileNotFoundError(
+                f"adapter {adapter_path} not found for policy {self.name!r}; train it first, or "
+                "pass --allow-fallback to use the base model"
+            )
         try:
             os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
             from vllm import LLM, SamplingParams  # noqa: F401
@@ -389,19 +411,31 @@ class VLLMPolicy:
             self._LLM = LLM
             self._SamplingParams = SamplingParams
             lora_kwargs = {}
-            if adapter_path and Path(adapter_path).exists():
-                lora_kwargs = {"enable_lora": True, "max_lora_rank": 16}
-            self.llm = LLM(model=model_id, dtype="float32", **lora_kwargs)
+            self.lora_request = None
+            self.loaded_from = model_id
+            adapter = REPO_ROOT / adapter_path if adapter_path else None
+            if adapter is not None and adapter.exists():
+                from vllm.lora.request import LoRARequest
+
+                rank = int(json.loads((adapter / "adapter_config.json").read_text())["r"])
+                lora_kwargs = {"enable_lora": True, "max_lora_rank": max(8, rank)}
+                self.lora_request = LoRARequest(self.name, 1, str(adapter))
+                self.loaded_from = f"{model_id}+{adapter}"
+            self.llm = LLM(model=model_id, **lora_kwargs)
             self.tokenizer = self.llm.get_tokenizer()
             self.adapter_path = str(adapter_path) if adapter_path else None
             self.max_new_tokens = kwargs.get("max_new_tokens", 64)
             self.temperature = kwargs.get("temperature", 0.0)
             self.top_p = kwargs.get("top_p", 0.95)
         except Exception as exc:
-            logger.warning(
-                "vLLM requested but unavailable (%s); falling back to HFPolicy", exc
-            )
-            self.fallback = HFPolicy(model_id, adapter_path, **kwargs)
+            if not allow_fallback:
+                raise RuntimeError(
+                    f"vLLM was requested but is unavailable ({exc}); use --backend hf, or pass "
+                    "--allow-fallback"
+                ) from exc
+            logger.warning("vLLM requested but unavailable (%s); using HFPolicy", exc)
+            self.fallback = HFPolicy(model_id, adapter_path, name=self.name, **kwargs)
+            self.loaded_from = None
 
     def bind_task(self, task: Task) -> None:
         if self.fallback:
@@ -421,9 +455,10 @@ class VLLMPolicy:
             max_tokens=self.max_new_tokens,
             temperature=self.temperature,
             top_p=self.top_p,
-            stop=["\nACTION:", "\nFINISH:"],
         )
-        outputs = self.llm.generate([text], params, use_tqdm=False)
+        outputs = self.llm.generate(
+            [text], params, use_tqdm=False, lora_request=self.lora_request
+        )
         return outputs[0].outputs[0].text.strip()
 
 
@@ -466,6 +501,7 @@ def build_policy(
             fallback_id=str(model_cfg.get("fallback_id", "sshleifer/tiny-gpt2")),
             local_tiny_if_unavailable=bool(model_cfg.get("local_tiny_if_unavailable", True)),
             local_tiny_dir=str(model_cfg.get("local_tiny_dir", "assets/tiny_model")),
+            allow_fallback=bool(cfg.get("allow_fallback", False)),
         )
         model_id = str(model_cfg.get("id", "HuggingFaceTB/SmolLM2-135M-Instruct"))
         if backend == "vllm":
