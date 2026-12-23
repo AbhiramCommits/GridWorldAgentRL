@@ -190,6 +190,7 @@ def _loads_tolerant(text: str, repairs: list[str]) -> tuple[Any, str | None]:
             obj = ast.literal_eval(text)
             repairs.append("parsed with ast.literal_eval")
             return obj, None
-        except (ValueError, SyntaxError):
+        except (ValueError, SyntaxError, TypeError, MemoryError, RecursionError):
+            # A model can write anything, e.g. {{"a": 1}}: a set holding a dict.
             pass
         return None, str(first_err)

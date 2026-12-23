@@ -42,9 +42,11 @@ def _fake_episodes(monkeypatch, rewards):
     """Replace the episodes with fixed answers whose returns follow ``rewards``."""
     values = iter(rewards * 100)
 
-    def run_episode(env, task, policy, cfg, episode_seed=None):
+    def run_episode(env, task, policy, cfg, samples):
         value = next(values)
         turn = {"prompt": env.reset(), "response": "FINISH: done" if value else "ACTION: billing"}
+        encode = policy.tokenizer.encode
+        samples[len(samples)] = [(encode(turn["prompt"]), encode(turn["response"]))]
         return Trajectory(
             task_id=task.task_id, family=task.family, policy="fake", seed=0, episode_seed=0,
             turns=[turn], terminal_reward=value,
@@ -53,8 +55,8 @@ def _fake_episodes(monkeypatch, rewards):
     monkeypatch.setattr(
         rl,
         "run_episodes",
-        lambda envs, tasks, policy, cfg, seeds: [
-            run_episode(env, task, policy, cfg) for env, task in zip(envs, tasks, strict=True)
+        lambda envs, tasks, policy, cfg, seeds, samples: [
+            run_episode(env, task, policy, cfg, samples) for env, task in zip(envs, tasks, strict=True)
         ],
     )
 

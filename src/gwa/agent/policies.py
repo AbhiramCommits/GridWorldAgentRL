@@ -195,6 +195,8 @@ class HFPolicy:
         self.tokenizer = None
         self.model = None
         self.loaded_from: str | None = None
+        # (prompt ids, sampled ids) of each row of the last ``act_batch`` call.
+        self.last_samples: list[tuple[list[int], list[int]]] = []
 
     # -- loading -------------------------------------------------------
     def _ensure_loaded(self) -> None:
@@ -274,6 +276,7 @@ class HFPolicy:
     def act_batch(self, prompts: list[str]) -> list[str]:
         """One response per prompt, generated together."""
         self._ensure_loaded()
+        self.last_samples = []
         import torch
         from transformers import StoppingCriteriaList
 
@@ -302,7 +305,14 @@ class HFPolicy:
                 gen_kwargs.update(temperature=self.temperature, top_p=self.top_p)
             with torch.inference_mode():
                 output = self.model.generate(input_ids=ids, **gen_kwargs)
-            texts = self.tokenizer.batch_decode(output[:, ids.shape[1] :], skip_special_tokens=True)
+            generated = output[:, ids.shape[1] :]
+            self.last_samples = [
+                (row[mask.bool()].tolist(), _sampled_ids(self.tokenizer, new.tolist()))
+                for row, mask, new in zip(
+                    inputs["input_ids"], inputs["attention_mask"], generated, strict=True
+                )
+            ]
+            texts = self.tokenizer.batch_decode(generated, skip_special_tokens=True)
             return [text.strip() for text in texts]
         except Exception as exc:
             if not self.allow_fallback:
@@ -386,6 +396,22 @@ class _StopCriteria:
             for token, row in zip(last, input_ids, strict=True)
         ]
         return torch.tensor(done, device=input_ids.device)
+
+
+def _sampled_ids(tokenizer, row: list[int]) -> list[int]:
+    """The tokens the model sampled: the row without the padding after its end.
+
+    The end-of-text token is kept only if the model produced it. A row stopped by
+    ``_StopCriteria`` or by the token limit has none, and must not be given one:
+    training on a token the policy never chose makes the KL estimate explode.
+    """
+    eos, pad = tokenizer.eos_token_id, tokenizer.pad_token_id
+    end = next((i for i, token in enumerate(row) if token in (eos, pad)), len(row))
+    if end == len(row) or row[end] != eos:
+        return row[:end]
+    if eos == pad and _turn_complete(tokenizer.decode(row[:end], skip_special_tokens=True)):
+        return row[:end]  # stopped by the criterion, then padded
+    return row[: end + 1]
 
 
 def _turn_complete(text: str) -> bool:

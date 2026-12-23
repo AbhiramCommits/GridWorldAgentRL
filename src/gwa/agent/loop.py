@@ -137,19 +137,23 @@ def run_episodes(
     policy: Policy,
     cfg: dict[str, Any],
     episode_seeds: list[int],
+    samples: dict[int, list[tuple[list[int], list[int]]]] | None = None,
 ) -> list[Trajectory]:
     """Run many episodes, ``rollout.batch_size`` at a time, one model call per turn.
 
     Sampling is seeded per batch, so an episode depends on the others in its batch.
     With a batch size of 1, or a policy without ``act_batch``, this is ``run_episode``
     in a loop.
+
+    ``samples`` is filled with the (prompt ids, sampled ids) of every turn, by episode.
     """
     size = int(cfg.get("rollout", {}).get("batch_size", 1))
     jobs = list(zip(envs, tasks, episode_seeds, strict=True))
-    if size <= 1 or not hasattr(policy, "act_batch"):
+    if samples is None and (size <= 1 or not hasattr(policy, "act_batch")):
         return [run_episode(env, task, policy, cfg, seed) for env, task, seed in jobs]
 
     results: list[Trajectory | None] = [None] * len(jobs)
+    size = max(size, 1)
     for start in range(0, len(jobs), size):
         batch = jobs[start : start + size]
         set_seed(batch[0][2])
@@ -160,6 +164,9 @@ def run_episodes(
         prompts = {index: next(episode) for index, episode in episodes.items()}
         while prompts:
             responses = policy.act_batch(list(prompts.values()))
+            if samples is not None:
+                for index, sample in zip(prompts, policy.last_samples, strict=True):
+                    samples.setdefault(index, []).append(sample)
             waiting = {}
             for index, response in zip(prompts, responses, strict=True):
                 try:

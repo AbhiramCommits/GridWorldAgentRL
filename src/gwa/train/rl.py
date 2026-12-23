@@ -84,12 +84,6 @@ def _task_from_prompt(prompt: str, task_by_prompt: dict[str, Task]) -> Task:
     raise KeyError("could not resolve the task for a GRPO prompt")
 
 
-def _render_prefix(tokenizer, user_content: str) -> str:
-    from ..train.common import render_prefix
-
-    return render_prefix(tokenizer, user_content)
-
-
 def make_rollout_func(cfg: dict[str, Any], mode: str, task_by_prompt: dict[str, Task]):
     """Return a TRL ``rollout_func`` that executes real multi-turn episodes."""
 
@@ -119,23 +113,17 @@ def make_rollout_func(cfg: dict[str, Any], mode: str, task_by_prompt: dict[str, 
                 int(cfg.get("seed", 0)) + counter["n"] * 13 + int(trainer.state.global_step)
             )
         envs = [make_env_for_task(task, cfg, reward_mode=mode) for task in tasks]
-        for prompt, traj in zip(
-            prompts, run_episodes(envs, tasks, policy, cfg, seeds), strict=True
-        ):
+        samples: dict[int, list[tuple[list[int], list[int]]]] = {}
+        trajectories = run_episodes(envs, tasks, policy, cfg, seeds, samples)
+        for index, traj in enumerate(trajectories):
             ret = episode_return(mode, traj.rewards, traj.terminal_reward)
 
             # Optimise the final model turn: its prompt contains the full history.
-            turn = traj.turns[-1] if traj.turns else {
-                "prompt": prompt,
-                "response": "FINISH: no output",
-            }
-            prefix = _render_prefix(tokenizer, turn["prompt"])
-            pids = tokenizer(prefix, add_special_tokens=False)["input_ids"]
-            response = turn.get("response") or "FINISH: no output"
-            cids = tokenizer(response, add_special_tokens=False)["input_ids"]
-            cids = cids + [tokenizer.eos_token_id]
-            if not pids:
-                pids = [tokenizer.bos_token_id or tokenizer.eos_token_id]
+            # Use the sampled ids, not re-tokenized text: any token the policy did not
+            # choose (an added EOS, a different split) can have a tiny probability.
+            pids, cids = samples[index][-1]
+            if not cids:
+                raise RuntimeError(f"episode {index} ended without a sampled token")
             prompt_ids_list.append(pids)
             completion_ids_list.append(cids)
             mask_list.append([1] * len(cids))
@@ -393,6 +381,7 @@ def run(cfg: dict[str, Any], mode: str) -> dict[str, Any]:
         "curve_path": str(curve_path),
         "final_mean_reward": rewards[-1] if rewards else 0.0,
         "final_mean_kl": kls[-1] if kls else 0.0,
+        "max_mean_kl": max(kls),
         "trainable_params": trainable,
         "total_params": total,
         "adapter_change_l2": change,
