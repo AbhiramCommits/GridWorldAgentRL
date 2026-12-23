@@ -4,7 +4,7 @@ PROFILE ?= smoke
 SEED ?= 0
 BACKEND ?= hf
 
-.PHONY: install tasks test test-all lint sft-data sft prefs dpo rl-sparse rl-dense eval report all gpu docker-build clean
+.PHONY: install tasks test test-all lint sft-data sft prefs dpo rl-sparse rl-dense eval report all gpu gpu-rl docker-build clean
 
 install:
 	uv venv --python 3.11 .venv
@@ -56,6 +56,10 @@ SEEDS ?= 0 1 2
 gpu:
 	mkdir -p results
 	$(MAKE) tasks sft-data sft prefs dpo PROFILE=gpu
+	$(MAKE) gpu-rl
+	$(MAKE) eval report PROFILE=gpu
+
+gpu-rl:
 	for mode in sparse dense; do \
 	  pids=""; \
 	  for s in $(SEEDS); do \
@@ -64,7 +68,6 @@ gpu:
 	  done; \
 	  for pid in $$pids; do wait $$pid || exit 1; done; \
 	done
-	$(MAKE) eval report PROFILE=gpu
 
 docker-build:
 	docker build -t gridworldagentrl .

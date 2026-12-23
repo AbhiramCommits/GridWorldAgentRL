@@ -15,7 +15,24 @@ from .common import (
     load_base_model,
     load_tokenizer,
     make_lora_config,
+    render_prefix,
 )
+
+
+def training_rows(records: list[dict[str, Any]], tokenizer) -> list[dict[str, str]]:
+    """Split each record into the exact prefix the agent sees and the turn to learn.
+
+    TRL trains on ``prompt`` + ``completion`` whenever both columns exist and ignores
+    ``text``. The records keep the bare user content under ``prompt``, so passing them
+    through would train on a prompt without the system message and chat template.
+    """
+    rows = []
+    for record in records:
+        prefix = render_prefix(tokenizer, record["prompt"])
+        if not record["text"].startswith(prefix):
+            raise ValueError(f"SFT record {record.get('task_id')} was built with another template")
+        rows.append({"prompt": prefix, "completion": record["text"][len(prefix) :]})
+    return rows
 
 
 def run(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -55,7 +72,6 @@ def run(cfg: dict[str, Any]) -> dict[str, Any]:
         dataloader_num_workers=0,
         remove_unused_columns=True,
         max_length=int(sec.get("max_length", 1024)),
-        dataset_text_field="text",
         packing=False,
         completion_only_loss=True,
         disable_tqdm=True,
@@ -63,7 +79,7 @@ def run(cfg: dict[str, Any]) -> dict[str, Any]:
     trainer = SFTTrainer(
         model=model,
         args=args,
-        train_dataset=Dataset.from_list(records),
+        train_dataset=Dataset.from_list(training_rows(records, tokenizer)),
         processing_class=tokenizer,
         peft_config=make_lora_config(cfg, "sft", model),
     )

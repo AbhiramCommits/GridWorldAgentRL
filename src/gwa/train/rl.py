@@ -303,7 +303,7 @@ def run(cfg: dict[str, Any], mode: str) -> dict[str, Any]:
         data_seed=int(cfg.get("seed", 0)),
         **device_args(cfg),
         fp16=False,
-        gradient_checkpointing=False,
+        gradient_checkpointing=bool(rl_cfg.get("gradient_checkpointing", False)),
         dataloader_pin_memory=False,
         dataloader_num_workers=0,
         remove_unused_columns=False,

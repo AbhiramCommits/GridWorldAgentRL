@@ -84,3 +84,21 @@ def test_prefs_header_records_rule(tmp_path):
     assert first["_type"] == "header"
     assert "chosen" in first["construction_rule"]
     assert "rejected" in first["construction_rule"]
+
+
+def test_sft_trains_on_the_prompt_the_agent_sees(tmp_path):
+    from gwa.agent.prompt import SYSTEM_PROMPT
+    from gwa.train.common import load_tokenizer, render_prefix
+    from gwa.train.sft import training_rows
+
+    cfg = _cfg(tmp_path)
+    build_sft(cfg)
+    records = load_sft_records(cfg)
+    tokenizer = load_tokenizer(cfg)
+    rows = training_rows(records, tokenizer)
+    assert len(rows) == len(records)
+    for record, row in zip(records, rows, strict=True):
+        assert set(row) == {"prompt", "completion"}
+        assert row["prompt"] == render_prefix(tokenizer, record["prompt"])
+        assert SYSTEM_PROMPT.strip() in row["prompt"]
+        assert row["completion"].startswith(record["completion"])

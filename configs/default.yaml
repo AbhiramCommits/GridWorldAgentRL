@@ -188,6 +188,8 @@ profiles:
       batch_size: 32
       group_size: 8
       train_tasks: 200
+      # Without it one run needs more than 24 GB; the gradients are the same.
+      gradient_checkpointing: true
     eval:
       policies: [base, sft, dpo, rl_sparse_s0, rl_sparse_s1, rl_sparse_s2,
                  rl_dense_s0, rl_dense_s1, rl_dense_s2, scripted]
