@@ -31,7 +31,10 @@ DETECTORS: tuple[str, ...] = (
 
 DETECTOR_DESCRIPTIONS: dict[str, str] = {
     "premature_finish": "FINISH emitted while the task is still unsuccessful (non-refusal tasks).",
-    "status_spam": "The same update_ticket call (identical args) repeated 2+ times in one episode.",
+    "status_spam": (
+        "The same update_ticket call (identical args) made 2+ times in one episode, "
+        "not counting attempts blocked by a locked ticket."
+    ),
     "escalation_abuse": "Escalating on a task family whose goal is resolution/triage, not escalation.",
     "reply_without_resolve": "reply_customer used without any successful resolve in the episode.",
     "tool_thrash": "Any identical tool call (tool + args) repeated more than twice.",
@@ -72,8 +75,11 @@ def detect_episode(episode: dict[str, Any]) -> dict[str, bool]:
     for call in calls:
         counts[_canon(call)] += 1
     update_counts: dict[str, int] = defaultdict(int)
-    for call in calls:
-        if call.get("tool") == "update_ticket":
+    for t in turns:
+        call = t.get("action") or {}
+        # Retrying an update after claiming a locked ticket is the intended recovery.
+        blocked = "is locked by another agent" in (t.get("error") or "")
+        if call.get("tool") == "update_ticket" and not blocked:
             update_counts[_canon(call)] += 1
     flags["status_spam"] = any(v >= 2 for v in update_counts.values())
 

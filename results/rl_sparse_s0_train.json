@@ -1,0 +1,43 @@
+{
+  "mode": "sparse",
+  "run": "rl_sparse_s0",
+  "seed": 0,
+  "trainer": "trl.GRPOTrainer",
+  "final_loss": 0.0020395261833425237,
+  "steps": 200,
+  "wall_seconds": 6015.24,
+  "n_train_prompts": 200,
+  "group_size": 8,
+  "beta": 0.04,
+  "temperature": 0.9,
+  "init_adapter": "/workspace/GridWorldAgentRL/checkpoints/sft",
+  "curve_path": "/workspace/GridWorldAgentRL/results/rl_sparse_s0_curve.jsonl",
+  "final_mean_reward": 0.8843749761581421,
+  "final_mean_kl": 0.013582762330770493,
+  "max_mean_kl": 0.7715044021606445,
+  "trainable_params": 1081344,
+  "total_params": 496195456,
+  "adapter_change_l2": 0.42959621490000827,
+  "mean_group_reward_std": 0.24086794869042932,
+  "zero_advantage_fraction": 0.4725,
+  "learned_nothing": false,
+  "output_dir": "/workspace/GridWorldAgentRL/checkpoints/rl_sparse_s0",
+  "adapter_sha256": "777fcb0711e0cd2c76fbd7966fcb0ac6f2ab92c3f309733b76f2ddb3734059ce",
+  "config": {
+    "max_steps": 200,
+    "batch_size": 32,
+    "grad_accum": 1,
+    "lr": 5e-05,
+    "group_size": 8,
+    "beta": 0.04,
+    "loss_type": "grpo"
+  },
+  "metadata": {
+    "profile": "gpu",
+    "seed": 0,
+    "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+    "git_commit": "unknown",
+    "config_path": "configs/smoke.yaml",
+    "device": "NVIDIA GeForce RTX 4090"
+  }
+}

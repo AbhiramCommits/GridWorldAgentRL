@@ -25,10 +25,13 @@ def _read_curve(path: Path) -> list[dict]:
 
 
 def rl_runs(results: Path, mode: str) -> list[list[dict]]:
-    """Curves of every run of one reward mode: untagged, or one per --tag."""
-    paths = sorted(results.glob(f"rl_{mode}_curve.jsonl")) + sorted(
-        results.glob(f"rl_{mode}_*_curve.jsonl")
-    )
+    """Curves of the runs of one reward mode: one per --tag, else the untagged run.
+
+    The two are never mixed, since an untagged run usually comes from another profile.
+    """
+    paths = sorted(results.glob(f"rl_{mode}_*_curve.jsonl")) or [
+        results / f"rl_{mode}_curve.jsonl"
+    ]
     return [rows for rows in map(_read_curve, paths) if rows]
 
 

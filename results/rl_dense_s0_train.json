@@ -1,0 +1,43 @@
+{
+  "mode": "dense",
+  "run": "rl_dense_s0",
+  "seed": 0,
+  "trainer": "trl.GRPOTrainer",
+  "final_loss": 0.002148634318563811,
+  "steps": 200,
+  "wall_seconds": 5469.64,
+  "n_train_prompts": 200,
+  "group_size": 8,
+  "beta": 0.04,
+  "temperature": 0.9,
+  "init_adapter": "/workspace/GridWorldAgentRL/checkpoints/sft",
+  "curve_path": "/workspace/GridWorldAgentRL/results/rl_dense_s0_curve.jsonl",
+  "final_mean_reward": 1.0284374952316284,
+  "final_mean_kl": 0.013848443515598774,
+  "max_mean_kl": 3.7297799587249756,
+  "trainable_params": 1081344,
+  "total_params": 496195456,
+  "adapter_change_l2": 0.4206116294780536,
+  "mean_group_reward_std": 0.2174649003756349,
+  "zero_advantage_fraction": 0.52875,
+  "learned_nothing": false,
+  "output_dir": "/workspace/GridWorldAgentRL/checkpoints/rl_dense_s0",
+  "adapter_sha256": "514bdc83dd7e6e90c13ea1d196f7f5786464a7ecd65948d894b92cf31630448b",
+  "config": {
+    "max_steps": 200,
+    "batch_size": 32,
+    "grad_accum": 1,
+    "lr": 5e-05,
+    "group_size": 8,
+    "beta": 0.04,
+    "loss_type": "grpo"
+  },
+  "metadata": {
+    "profile": "gpu",
+    "seed": 0,
+    "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+    "git_commit": "unknown",
+    "config_path": "configs/smoke.yaml",
+    "device": "NVIDIA GeForce RTX 4090"
+  }
+}

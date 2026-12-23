@@ -17,9 +17,12 @@ def _read_curve(path: Path) -> list[dict[str, Any]]:
 
 
 def _rl_logs(results: Path) -> list[dict[str, Any]]:
-    paths = sorted(results.glob("rl_sparse*_train.json")) + sorted(
-        results.glob("rl_dense*_train.json")
-    )
+    paths = []
+    for mode in ("sparse", "dense"):
+        # Tagged runs if there are any, else the untagged one, as in plots.rl_runs.
+        paths += sorted(results.glob(f"rl_{mode}_*_train.json")) or sorted(
+            results.glob(f"rl_{mode}_train.json")
+        )
     return [read_json(path, {}) or {} for path in paths]
 
 
