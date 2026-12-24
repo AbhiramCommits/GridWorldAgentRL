@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import random
 import subprocess
 from collections.abc import Iterable
@@ -11,7 +12,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import torch
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -19,10 +19,14 @@ CONFIG_DIR = REPO_ROOT / "configs"
 
 
 def set_seed(seed: int) -> None:
-    """Seed Python, NumPy, and Torch (CPU + CUDA) for reproducible runs."""
+    """Seed Python, NumPy, and, when it is installed, Torch (CPU + CUDA)."""
     os.environ["PYTHONHASHSEED"] = str(seed)
     random.seed(seed)
     np.random.seed(seed)
+    try:
+        import torch
+    except ImportError:  # the environment, parser and metrics work without it
+        return
     torch.manual_seed(seed)
     # Small-model CPU training on Apple Silicon is fastest with 4 threads.
     torch.set_num_threads(int(os.environ.get("GWA_NUM_THREADS", "4")))
@@ -87,6 +91,20 @@ def git_commit_hash(short: bool = True) -> str:
         return "unknown"
 
 
+def _relative(path: str | None) -> str | None:
+    if path and REPO_ROOT in Path(path).parents:
+        return str(Path(path).relative_to(REPO_ROOT))
+    return path
+
+
+def _device_name(device: str) -> str:
+    if device.startswith("cuda"):
+        import torch
+
+        return torch.cuda.get_device_name(device)
+    return f"{platform.system()} {platform.machine()} CPU"
+
+
 def run_metadata(cfg: dict[str, Any], **extra: Any) -> dict[str, Any]:
     """Standard provenance block attached to every result artifact."""
     meta = {
@@ -94,7 +112,8 @@ def run_metadata(cfg: dict[str, Any], **extra: Any) -> dict[str, Any]:
         "seed": cfg.get("seed"),
         "model_id": cfg.get("model", {}).get("id"),
         "git_commit": git_commit_hash(),
-        "config_path": cfg.get("config_path"),
+        "config_path": _relative(cfg.get("config_path")),
+        "device": _device_name(str(cfg.get("model", {}).get("device", "cpu"))),
     }
     meta.update(extra)
     return meta

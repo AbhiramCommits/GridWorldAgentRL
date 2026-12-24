@@ -9,7 +9,9 @@ from ..data.build_prefs import load_pairs
 from ..utils import run_metadata, set_seed, write_json
 from .common import (
     adapter_dir,
+    adapter_sha256,
     count_trainable_params,
+    device_args,
     load_base_model,
     load_tokenizer,
     make_lora_config,
@@ -48,8 +50,7 @@ def run(cfg: dict[str, Any]) -> dict[str, Any]:
         report_to="none",
         seed=int(cfg.get("seed", 0)),
         data_seed=int(cfg.get("seed", 0)),
-        use_cpu=str(cfg.get("model", {}).get("device", "cpu")) == "cpu",
-        bf16=False,
+        **device_args(cfg),
         fp16=False,
         gradient_checkpointing=False,
         dataloader_pin_memory=False,
@@ -82,6 +83,7 @@ def run(cfg: dict[str, Any]) -> dict[str, Any]:
         "trainable_fraction": round(trainable / max(1, total), 6),
         "loss_history": [h["loss"] for h in trainer.state.log_history if "loss" in h],
         "output_dir": str(out_dir),
+        "adapter_sha256": adapter_sha256(out_dir),
         "config": {
             "max_steps": args.max_steps,
             "batch_size": args.per_device_train_batch_size,

@@ -20,6 +20,8 @@ def test_train_rl_two_steps_end_to_end(tmp_path):
             "batch_size": 2,
             "train_tasks": 2,
             "init_from_sft": False,
+            # Two steps of an untrained model need not produce any reward.
+            "allow_zero_advantage": True,
             "output_dir_dense": str(tmp_path / "rl_dense"),
         }
     )

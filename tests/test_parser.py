@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from gwa.agent.parser import parse_response
 
 
@@ -113,3 +115,9 @@ def test_action_before_finish_wins():
     text = 'ACTION: {"tool": "get_ticket", "args": {"ticket_id": "T-0001"}}\nFINISH: done'
     p = parse_response(text)
     assert p.action is not None and p.finish is None
+
+
+@pytest.mark.parametrize("payload", ['{{"tool": "get_ticket"}}', "{[1]: 2}", "{" * 5000])
+def test_unevaluable_literals_are_malformed(payload):
+    p = parse_response(f"PLAN:\n1. Look up.\nACTION: {payload}")
+    assert p.malformed and "could not parse" in p.error

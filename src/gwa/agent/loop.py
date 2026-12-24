@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Generator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -44,6 +45,7 @@ class Trajectory:
     error: str | None = None
     optimal_steps: int = 0
     subgoals: dict[str, bool] = field(default_factory=dict)
+    loaded_from: str | None = None
 
     @property
     def actual_tool_calls(self) -> int:
@@ -76,6 +78,7 @@ class Trajectory:
             "error": self.error,
             "optimal_steps": self.optimal_steps,
             "subgoals": self.subgoals,
+            "loaded_from": self.loaded_from,
         }
 
     def to_json(self) -> str:
@@ -116,7 +119,68 @@ def run_episode(
     cfg: dict[str, Any],
     episode_seed: int | None = None,
 ) -> Trajectory:
-    """Run one full episode and return a serializable :class:`Trajectory`.
+    """Run one full episode and return a serializable :class:`Trajectory`."""
+    seed = int(episode_seed if episode_seed is not None else cfg.get("seed", 0))
+    set_seed(seed)
+    episode = _episode(env, task, policy, cfg, seed)
+    prompt = next(episode)
+    while True:
+        try:
+            prompt = episode.send(policy.act(prompt))
+        except StopIteration as stop:
+            return stop.value
+
+
+def run_episodes(
+    envs: list[CRMEnv],
+    tasks: list[Task],
+    policy: Policy,
+    cfg: dict[str, Any],
+    episode_seeds: list[int],
+    samples: dict[int, list[tuple[list[int], list[int]]]] | None = None,
+) -> list[Trajectory]:
+    """Run many episodes, ``rollout.batch_size`` at a time, one model call per turn.
+
+    Sampling is seeded per batch, so an episode depends on the others in its batch.
+    With a batch size of 1, or a policy without ``act_batch``, this is ``run_episode``
+    in a loop.
+
+    ``samples`` is filled with the (prompt ids, sampled ids) of every turn, by episode.
+    """
+    size = int(cfg.get("rollout", {}).get("batch_size", 1))
+    jobs = list(zip(envs, tasks, episode_seeds, strict=True))
+    if samples is None and (size <= 1 or not hasattr(policy, "act_batch")):
+        return [run_episode(env, task, policy, cfg, seed) for env, task, seed in jobs]
+
+    results: list[Trajectory | None] = [None] * len(jobs)
+    size = max(size, 1)
+    for start in range(0, len(jobs), size):
+        batch = jobs[start : start + size]
+        set_seed(batch[0][2])
+        episodes = {
+            start + offset: _episode(env, task, policy, cfg, seed)
+            for offset, (env, task, seed) in enumerate(batch)
+        }
+        prompts = {index: next(episode) for index, episode in episodes.items()}
+        while prompts:
+            responses = policy.act_batch(list(prompts.values()))
+            if samples is not None:
+                for index, sample in zip(prompts, policy.last_samples, strict=True):
+                    samples.setdefault(index, []).append(sample)
+            waiting = {}
+            for index, response in zip(prompts, responses, strict=True):
+                try:
+                    waiting[index] = episodes[index].send(response)
+                except StopIteration as stop:
+                    results[index] = stop.value
+            prompts = waiting
+    return [traj for traj in results if traj is not None]
+
+
+def _episode(
+    env: CRMEnv, task: Task, policy: Policy, cfg: dict[str, Any], ep_seed: int
+) -> Generator[str, str, Trajectory]:
+    """One episode as a generator: yields each prompt and is sent the response.
 
     Replanning is counted when the model emits a *changed* plan on the turn
     immediately after a tool failure or malformed output. A plan that is merely
@@ -127,8 +191,6 @@ def run_episode(
     max_turns = int(
         cfg.get("rollout", {}).get("max_turns", agent_cfg.get("max_turns", 8))
     )
-    ep_seed = int(episode_seed if episode_seed is not None else cfg.get("seed", 0))
-    set_seed(ep_seed)
 
     if hasattr(policy, "bind_task"):
         policy.bind_task(task)
@@ -155,7 +217,7 @@ def run_episode(
         if env.done:
             break
         prompt = build_user_content(task.instruction, obs, history, cfg)
-        response = policy.act(prompt)
+        response = yield prompt
         parsed = parse_response(response)
         if parsed.plan:
             traj.plans.append(parsed.plan)
@@ -261,6 +323,9 @@ def run_episode(
     ok, subgoals = env.success()
     traj.success = bool(ok)
     traj.subgoals = subgoals
+    # Set after acting: Hugging Face policies load their weights on the first turn.
+    source = getattr(policy, "fallback", None) or policy
+    traj.loaded_from = getattr(source, "loaded_from", None)
     traj.terminal_reward = float(env.final_terminal_reward())
     traj.dense_return = float(episode_return("dense", traj.rewards, traj.terminal_reward))
     traj.finish_summary = env.state.finish_summary if env.state else None

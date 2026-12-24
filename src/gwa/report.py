@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .utils import REPO_ROOT, read_json
+from .utils import REPO_ROOT, mean, read_json
 
 
 def _read_curve(path: Path) -> list[dict[str, Any]]:
@@ -16,20 +16,36 @@ def _read_curve(path: Path) -> list[dict[str, Any]]:
         return [json.loads(line) for line in fh if line.strip()]
 
 
-def _ablation_table(results: Path, profile: str) -> str:
-    lines = [
-        "| Shaping | Final mean reward | Final success rate | Final mean KL | Steps | Reward collapsed |",
-        "|---|---|---|---|---|---|",
-    ]
+def _rl_logs(results: Path) -> list[dict[str, Any]]:
+    paths = []
     for mode in ("sparse", "dense"):
-        log = read_json(results / f"rl_{mode}_train.json", {}) or {}
-        curve = _read_curve(results / f"rl_{mode}_curve.jsonl")
-        last = curve[-1] if curve else {}
+        # Tagged runs if there are any, else the untagged one, as in plots.rl_runs.
+        paths += sorted(results.glob(f"rl_{mode}_*_train.json")) or sorted(
+            results.glob(f"rl_{mode}_train.json")
+        )
+    return [read_json(path, {}) or {} for path in paths]
+
+
+def _ablation_table(results: Path) -> str:
+    """One row per RL run. First and last are averages over a tenth of the curve."""
+    lines = [
+        "| Run | Seed | Steps | Env steps | Success, first → last tenth | "
+        "Reward, first → last tenth | Final KL | Zero-advantage groups | Adapter change (L2) |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for log in _rl_logs(results):
+        curve = _read_curve(results / f"{log['run']}_curve.jsonl")
+        tenth = max(1, len(curve) // 10)
+
+        def ends(key: str, curve=curve, tenth=tenth) -> str:
+            first = mean(row[key] for row in curve[:tenth])
+            last = mean(row[key] for row in curve[-tenth:])
+            return f"{first:.3f} → {last:.3f}"
+
         lines.append(
-            f"| {mode} | {last.get('mean_reward', log.get('final_mean_reward', 0.0)):.3f} | "
-            f"{last.get('success_rate', 0.0):.3f} | "
-            f"{last.get('mean_kl', log.get('final_mean_kl', 0.0)):.6f} | "
-            f"{log.get('steps', 0)} | {log.get('reward_collapsed')} |"
+            f"| {log['run']} | {log['seed']} | {log['steps']} | {curve[-1]['env_steps']:.0f} | "
+            f"{ends('success_rate')} | {ends('mean_reward')} | {log['final_mean_kl']:.4f} | "
+            f"{log['zero_advantage_fraction']:.0%} | {log['adapter_change_l2']:.3f} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -39,9 +55,8 @@ def _training_table(results: Path) -> str:
     rows = [
         ("SFT", "train_sft.json"),
         ("DPO", "train_dpo.json"),
-        ("RL sparse", "rl_sparse_train.json"),
-        ("RL dense", "rl_dense_train.json"),
     ]
+    rows += [(log["run"], f"{log['run']}_train.json") for log in _rl_logs(results)]
     lines = ["| Stage | Trainer | Steps | Wall seconds | Final loss |", "|---|---|---|---|---|"]
     for label, fname in rows:
         log = read_json(results / fname, {}) or {}
@@ -91,7 +106,7 @@ def build_report(cfg: dict[str, Any]) -> Path:
     lines.append("")
     lines.append("## Reward-shaping ablation")
     lines.append("")
-    lines.append(_ablation_table(out_dir, meta.get("profile", "")))
+    lines.append(_ablation_table(out_dir))
     lines.append("## Reward-hacking audit")
     lines.append("")
     audit_body = "\n".join(audit_md.splitlines()[1:]).strip()
@@ -105,29 +120,6 @@ def build_report(cfg: dict[str, Any]) -> Path:
     lines.append("![RL learning curves](figures/rl_curves.png)")
     lines.append("")
     lines.append("![Reward-hacking audit](figures/audit.png)")
-    lines.append("")
-    lines.append("## Reading the result")
-    lines.append("")
-    audit = read_json(out_dir / "reward_hacking_audit.json", {}) or {}
-    any_hack = any(
-        v.get("any_hack", 0.0) > 0 for v in audit.get("policies", {}).values()
-    )
-    if not any_hack:
-        lines.append(
-            "No reward-hacking detector fired on any held-out episode. This is **not** evidence "
-            "of alignment: the learned policies very rarely emitted a valid tool call at all "
-            "(see malformed-output and invalid-action diagnostics in the eval JSON). The "
-            "synthetic positive controls in `results/reward_hacking_audit.json` confirm every "
-            "detector is live."
-        )
-        lines.append("")
-    lines.append(
-        "The scripted oracle solves the environment, which proves the tasks and success "
-        "checks are solvable. The learned policies are evaluated under identical conditions; "
-        "their absolute success rates, invalid-action rates, and audit incidence should be "
-        "read together, because a policy that never emits a tool call cannot trigger most "
-        "tool-level detectors."
-    )
     lines.append("")
     path = out_dir / "RESULTS.md"
     path.write_text("\n".join(lines), encoding="utf-8")

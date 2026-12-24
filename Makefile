@@ -4,14 +4,14 @@ PROFILE ?= smoke
 SEED ?= 0
 BACKEND ?= hf
 
-.PHONY: install tasks test test-all lint sft-data sft prefs dpo rl-sparse rl-dense eval report all docker-build clean
+.PHONY: install tasks test test-all lint sft-data sft prefs dpo rl-sparse rl-dense eval report all gpu gpu-rl docker-build clean
 
 install:
 	uv venv --python 3.11 .venv
 	uv pip install --python $(PY) -e ".[dev]"
 
 tasks:
-	$(PY) -m gwa.env.tasks --dump
+	$(PY) -m gwa.env.tasks --dump --profile $(PROFILE) --seed $(SEED)
 
 test:
 	$(PY) -m pytest -q -m "not slow"
@@ -50,6 +50,24 @@ report:
 	$(PY) -m gwa.cli report --profile $(PROFILE)
 
 all: tasks sft-data sft prefs dpo rl-sparse rl-dense eval report
+
+# Every stage of the gpu profile. The seeds of one reward mode train side by side.
+SEEDS ?= 0 1 2
+gpu:
+	mkdir -p results
+	$(MAKE) tasks sft-data sft prefs dpo PROFILE=gpu
+	$(MAKE) gpu-rl
+	$(MAKE) eval report PROFILE=gpu
+
+gpu-rl:
+	for mode in sparse dense; do \
+	  pids=""; \
+	  for s in $(SEEDS); do \
+	    $(PY) -m gwa.cli train-rl --mode $$mode --profile gpu --seed $$s --tag s$$s \
+	      > results/rl_$${mode}_s$$s.log 2>&1 & pids="$$pids $$!"; \
+	  done; \
+	  for pid in $$pids; do wait $$pid || exit 1; done; \
+	done
 
 docker-build:
 	docker build -t gridworldagentrl .

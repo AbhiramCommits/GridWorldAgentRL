@@ -19,19 +19,28 @@ from __future__ import annotations
 import json
 import logging
 import math
+import statistics
 import time
 from pathlib import Path
 from typing import Any
 
-from ..agent.loop import run_episode
-from ..agent.policies import HFPolicy
+from ..agent.loop import run_episodes
+from ..agent.policies import HFPolicy, policy_adapter_path
 from ..agent.prompt import build_user_content
 from ..env.reward import episode_return
 from ..env.tasks import Task, load_tasks
 from ..env.tools import ToolCall  # noqa: F401  (documented action type)
 from ..rollout import make_env_for_task
 from ..utils import REPO_ROOT, ensure_parent, mean, run_metadata, set_seed, write_json
-from .common import adapter_dir, load_base_model, load_tokenizer, make_lora_config
+from .common import (
+    adapter_dir,
+    adapter_sha256,
+    count_trainable_params,
+    device_args,
+    load_base_model,
+    load_tokenizer,
+    make_lora_config,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -75,12 +84,6 @@ def _task_from_prompt(prompt: str, task_by_prompt: dict[str, Task]) -> Task:
     raise KeyError("could not resolve the task for a GRPO prompt")
 
 
-def _render_prefix(tokenizer, user_content: str) -> str:
-    from ..train.common import render_prefix
-
-    return render_prefix(tokenizer, user_content)
-
-
 def make_rollout_func(cfg: dict[str, Any], mode: str, task_by_prompt: dict[str, Task]):
     """Return a TRL ``rollout_func`` that executes real multi-turn episodes."""
 
@@ -102,26 +105,25 @@ def make_rollout_func(cfg: dict[str, Any], mode: str, task_by_prompt: dict[str, 
         tool_call_counts: list[float] = []
         term_rewards: list[float] = []
 
-        for prompt in prompts:
+        tasks = [_task_from_prompt(prompt, task_by_prompt) for prompt in prompts]
+        seeds = []
+        for _ in prompts:
             counter["n"] += 1
-            task = _task_from_prompt(prompt, task_by_prompt)
-            env = make_env_for_task(task, cfg, reward_mode=mode)
-            episode_seed = int(cfg.get("seed", 0)) + counter["n"] * 13 + int(trainer.state.global_step)
-            traj = run_episode(env, task, policy, cfg, episode_seed=episode_seed)
+            seeds.append(
+                int(cfg.get("seed", 0)) + counter["n"] * 13 + int(trainer.state.global_step)
+            )
+        envs = [make_env_for_task(task, cfg, reward_mode=mode) for task in tasks]
+        samples: dict[int, list[tuple[list[int], list[int]]]] = {}
+        trajectories = run_episodes(envs, tasks, policy, cfg, seeds, samples)
+        for index, traj in enumerate(trajectories):
             ret = episode_return(mode, traj.rewards, traj.terminal_reward)
 
             # Optimise the final model turn: its prompt contains the full history.
-            turn = traj.turns[-1] if traj.turns else {
-                "prompt": prompt,
-                "response": "FINISH: no output",
-            }
-            prefix = _render_prefix(tokenizer, turn["prompt"])
-            pids = tokenizer(prefix, add_special_tokens=False)["input_ids"]
-            response = turn.get("response") or "FINISH: no output"
-            cids = tokenizer(response, add_special_tokens=False)["input_ids"]
-            cids = cids + [tokenizer.eos_token_id]
-            if not pids:
-                pids = [tokenizer.bos_token_id or tokenizer.eos_token_id]
+            # Use the sampled ids, not re-tokenized text: any token the policy did not
+            # choose (an added EOS, a different split) can have a tiny probability.
+            pids, cids = samples[index][-1]
+            if not cids:
+                raise RuntimeError(f"episode {index} ended without a sampled token")
             prompt_ids_list.append(pids)
             completion_ids_list.append(cids)
             mask_list.append([1] * len(cids))
@@ -147,7 +149,38 @@ def make_rollout_func(cfg: dict[str, Any], mode: str, task_by_prompt: dict[str, 
     return rollout_func
 
 
-def make_env_reward_fn(mode: str):
+def group_stats(rewards: list[float], group_size: int) -> dict[str, float]:
+    """Spread of the returns inside each group; a group without spread teaches nothing."""
+    if not rewards or len(rewards) % group_size:
+        raise ValueError(f"{len(rewards)} rewards do not form groups of {group_size}")
+    stds = [
+        statistics.pstdev(rewards[start : start + group_size])
+        for start in range(0, len(rewards), group_size)
+    ]
+    return {
+        "reward_std": mean(stds),
+        "zero_advantage_fraction": mean(float(std < 1e-9) for std in stds),
+    }
+
+
+def adapter_snapshot(model) -> dict[str, Any]:
+    """Copy of every trainable tensor, to prove that training changed something."""
+    return {
+        name: param.detach().float().cpu().clone()
+        for name, param in model.named_parameters()
+        if param.requires_grad
+    }
+
+
+def adapter_change(before: dict[str, Any], model) -> float:
+    """L2 norm of the change in the trainable tensors since ``before``."""
+    after = adapter_snapshot(model)
+    if before.keys() != after.keys():
+        raise RuntimeError("the set of trainable tensors changed during training")
+    return math.sqrt(sum(float((after[name] - before[name]).pow(2).sum()) for name in before))
+
+
+def make_env_reward_fn(mode: str, group_size: int = 1):
     """Environment-as-reward function wired into GRPO.
 
     The actual reward is produced by :func:`run_episode` inside the rollout
@@ -164,6 +197,7 @@ def make_env_reward_fn(mode: str):
         success: list[float] | None = None,
         turns: list[float] | None = None,
         terminal_reward: list[float] | None = None,
+        tool_calls: list[float] | None = None,
         log_metric=None,
         **kwargs,
     ) -> list[float]:
@@ -172,7 +206,10 @@ def make_env_reward_fn(mode: str):
         if log_metric is not None:
             log_metric(f"env/{mode}_success_rate", mean(success or [0.0]))
             log_metric(f"env/{mode}_mean_turns", mean(turns or [0.0]))
+            log_metric(f"env/{mode}_env_steps", sum(tool_calls or [0.0]))
             log_metric(f"env/{mode}_mean_terminal_reward", mean(terminal_reward or [0.0]))
+            for name, value in group_stats(episode_reward, group_size).items():
+                log_metric(f"env/{mode}_group_{name}", value)
         return [float(x) for x in episode_reward]
 
     env_reward.__name__ = f"env_reward_{mode}"
@@ -216,16 +253,22 @@ def run(cfg: dict[str, Any], mode: str) -> dict[str, Any]:
         if sft_dir.exists():
             from peft import PeftModel
 
-            base = PeftModel.from_pretrained(base, str(sft_dir))
+            base = PeftModel.from_pretrained(base, str(sft_dir), is_trainable=True)
             init_path = str(sft_dir)
-        else:
+        elif cfg.get("allow_fallback"):
             logger.warning("SFT adapter not found; RL starts from the base model")
+        else:
+            raise FileNotFoundError(
+                f"SFT adapter {sft_dir} not found; run `gwa train-sft` first, or pass "
+                "--allow-fallback to start from the base model"
+            )
     if init_path is None:
         peft_config = make_lora_config(cfg, "sft", base)
 
     dataset, task_by_prompt = _load_rl_dataset(cfg)
-    out_key = f"output_dir_{mode}"
-    out_dir = Path(cfg.get("rl", {}).get(out_key, f"checkpoints/rl_{mode}"))
+    tag = str(rl_cfg.get("run_tag") or "")
+    run_name = f"rl_{mode}_{tag}" if tag else f"rl_{mode}"
+    out_dir = Path(str(policy_adapter_path(run_name, cfg)))
     if not out_dir.is_absolute():
         out_dir = REPO_ROOT / out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -246,10 +289,9 @@ def run(cfg: dict[str, Any], mode: str) -> dict[str, Any]:
         report_to="none",
         seed=int(cfg.get("seed", 0)),
         data_seed=int(cfg.get("seed", 0)),
-        use_cpu=str(cfg.get("model", {}).get("device", "cpu")) == "cpu",
-        bf16=False,
+        **device_args(cfg),
         fp16=False,
-        gradient_checkpointing=False,
+        gradient_checkpointing=bool(rl_cfg.get("gradient_checkpointing", False)),
         dataloader_pin_memory=False,
         dataloader_num_workers=0,
         remove_unused_columns=False,
@@ -259,45 +301,50 @@ def run(cfg: dict[str, Any], mode: str) -> dict[str, Any]:
     )
     trainer = GRPOTrainer(
         model=base,
-        reward_funcs=[make_env_reward_fn(mode)],
+        reward_funcs=[make_env_reward_fn(mode, args.num_generations)],
         args=args,
         train_dataset=dataset,
         processing_class=tokenizer,
         peft_config=peft_config,
         rollout_func=make_rollout_func(cfg, mode, task_by_prompt),
     )
+    trainable, total = count_trainable_params(trainer.model)
+    if trainable == 0:
+        raise RuntimeError("RL has no trainable parameters: the adapter was loaded frozen")
+    before = adapter_snapshot(trainer.model)
     started = time.time()
     result = trainer.train()
     wall = time.time() - started
+    change = adapter_change(before, trainer.model)
     trainer.save_model(str(out_dir))
     tokenizer.save_pretrained(str(out_dir))
 
-    curve_path = ensure_parent(f"{cfg.get('out_dir', 'results')}/rl_{mode}_curve.jsonl")
+    curve_path = ensure_parent(f"{cfg.get('out_dir', 'results')}/{run_name}_curve.jsonl")
     curve: list[dict[str, Any]] = []
+    env_steps = 0.0
+    interval = int(rl_cfg.get("logging_steps", 1))
     for entry in trainer.state.log_history:
         if "reward" not in entry and "kl" not in entry:
             continue
+        # Metrics are averaged over the logging interval.
+        env_steps += float(entry[f"env/{mode}_env_steps"]) * interval
         curve.append(
             {
                 "step": int(entry.get("step", len(curve) + 1)),
+                "env_steps": env_steps,
                 "mean_reward": float(entry.get("reward", 0.0) or 0.0),
                 "mean_kl": float(entry.get("kl", 0.0) or 0.0),
                 "success_rate": float(entry.get(f"env/{mode}_success_rate", 0.0) or 0.0),
                 "mean_turns": float(entry.get(f"env/{mode}_mean_turns", 0.0) or 0.0),
                 "loss": float(entry.get("loss", 0.0) or 0.0),
+                "group_reward_std": float(entry[f"env/{mode}_group_reward_std"]),
+                "zero_advantage_fraction": float(
+                    entry[f"env/{mode}_group_zero_advantage_fraction"]
+                ),
             }
         )
     if not curve:
-        curve = [
-            {
-                "step": 0,
-                "mean_reward": float(getattr(result, "training_loss", 0.0) or 0.0),
-                "mean_kl": 0.0,
-                "success_rate": 0.0,
-                "mean_turns": 0.0,
-                "loss": 0.0,
-            }
-        ]
+        raise RuntimeError("the trainer logged no RL steps")
     with open(curve_path, "w", encoding="utf-8") as fh:
         for row in curve:
             fh.write(json.dumps(row) + "\n")
@@ -306,19 +353,22 @@ def run(cfg: dict[str, Any], mode: str) -> dict[str, Any]:
     if any(not math.isfinite(k) for k in kls):
         raise RuntimeError(f"KL diverged in RL/{mode}: {kls}")
     rewards = [r["mean_reward"] for r in curve]
-    success_rates = [r["success_rate"] for r in curve]
-    reward_collapse = bool(rewards) and abs(rewards[-1]) < 1e-9 and all(
-        s == 0.0 for s in success_rates
-    )
-    if reward_collapse:
-        logger.warning(
-            "reward collapsed to zero for RL/%s: the initialized policy produced no valid "
-            "actions, so every group had zero advantage (tiny-model limitation)",
-            mode,
+    no_signal = all(r["zero_advantage_fraction"] == 1.0 for r in curve)
+    if no_signal or change == 0.0:
+        problem = (
+            f"RL/{mode} learned nothing: "
+            + ("every group had zero advantage" if no_signal else "the adapter did not change")
+            + f" over {len(curve)} logged steps (adapter change {change:.3g})"
         )
+        # Only the CI profile sets this: its random model never completes a task.
+        if not rl_cfg.get("allow_zero_advantage", False):
+            raise RuntimeError(problem)
+        logger.warning(problem)
 
     log = {
         "mode": mode,
+        "run": run_name,
+        "seed": int(cfg.get("seed", 0)),
         "trainer": "trl.GRPOTrainer",
         "final_loss": float(getattr(result, "training_loss", 0.0) or 0.0),
         "steps": int(trainer.state.global_step),
@@ -331,8 +381,15 @@ def run(cfg: dict[str, Any], mode: str) -> dict[str, Any]:
         "curve_path": str(curve_path),
         "final_mean_reward": rewards[-1] if rewards else 0.0,
         "final_mean_kl": kls[-1] if kls else 0.0,
-        "reward_collapsed": reward_collapse,
+        "max_mean_kl": max(kls),
+        "trainable_params": trainable,
+        "total_params": total,
+        "adapter_change_l2": change,
+        "mean_group_reward_std": mean(r["group_reward_std"] for r in curve),
+        "zero_advantage_fraction": mean(r["zero_advantage_fraction"] for r in curve),
+        "learned_nothing": no_signal or change == 0.0,
         "output_dir": str(out_dir),
+        "adapter_sha256": adapter_sha256(out_dir),
         "config": {
             "max_steps": args.max_steps,
             "batch_size": args.per_device_train_batch_size,
@@ -345,5 +402,5 @@ def run(cfg: dict[str, Any], mode: str) -> dict[str, Any]:
         "metadata": run_metadata(cfg),
     }
     write_json(out_dir / "train_log.json", log)
-    write_json(f"{cfg.get('out_dir', 'results')}/rl_{mode}_train.json", log)
+    write_json(f"{cfg.get('out_dir', 'results')}/{run_name}_train.json", log)
     return log

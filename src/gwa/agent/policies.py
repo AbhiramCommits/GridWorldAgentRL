@@ -1,7 +1,7 @@
 """Policy backends: scripted oracle, Hugging Face, and optional vLLM.
 
-vLLM is never a hard dependency. ``VLLMPolicy`` imports it lazily and falls back to
-``HFPolicy`` with a warning when the extra is not installed.
+vLLM is optional and imported lazily. A missing adapter, model or vLLM install is an
+error unless ``allow_fallback`` is set.
 """
 
 from __future__ import annotations
@@ -11,9 +11,6 @@ import logging
 import os
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
-
-import torch
-from transformers import StoppingCriteria, StoppingCriteriaList
 
 from ..env.tasks import Task
 from ..env.tools import ToolCall
@@ -38,110 +35,122 @@ class Policy(Protocol):
 # Scripted oracle / ceiling
 # ---------------------------------------------------------------------------
 class ScriptedPolicy:
-    """Hand-coded near-optimal solver used as an oracle ceiling and fast test policy.
+    """Hand-coded solver: the ceiling, and the source of SFT demonstrations.
 
-    It ignores the LLM prompt but respects the same action interface, so it exercises
-    the real environment, tools, parser, and metric pipeline.
+    It makes the lookups a real agent needs, in order, so every id and code it uses has
+    already appeared in an observation. It takes those values from the task specification
+    instead of parsing them. It reacts to a locked ticket by claiming it and retrying.
     """
 
     name = "scripted"
+    loaded_from = "scripted solver (no model)"
 
     def __init__(self) -> None:
         self.task: Task | None = None
-        self.actions: list[ToolCall] = []
-        self.plans: list[str] = []
-        self.index = 0
-        self.needs_replan = False
+        self.queue: list[tuple[ToolCall, str]] = []
+        self.last: tuple[ToolCall, str] | None = None
+        self.recovery: str | None = None
 
     def bind_task(self, task: Task) -> None:
         self.task = task
-        self.index = 0
-        self.needs_replan = False
-        self.actions, self.plans = self._build(task)
+        self.queue = self._build(task)
+        self.last = None
+        self.recovery = None
 
     def observe_tool_result(self, ok: bool, error: str | None) -> None:
-        if not ok:
-            self.needs_replan = True
+        if ok or self.last is None or "locked" not in (error or ""):
+            return
+        claim = ToolCall("claim_ticket", {"ticket_id": self.last[0].args["ticket_id"]})
+        self.queue[:0] = [(claim, "Claim the locked ticket."), self.last]
+        self.recovery = "The ticket is locked, so claim it and then retry the change."
 
-    def _build(self, task: Task) -> tuple[list[ToolCall], list[str]]:
+    def _build(self, task: Task) -> list[tuple[ToolCall, str]]:
         spec = task.spec
-        actions: list[ToolCall] = []
-        plans: list[str] = []
-        if task.family == "triage_and_route":
-            for target in spec["targets"]:
-                actions.append(
-                    ToolCall(
-                        "update_ticket",
-                        {
-                            "ticket_id": target["ticket_id"],
-                            "priority": target["expected_priority"],
-                        },
-                    )
-                )
-                plans.append(
-                    f"Set {target['ticket_id']} to priority {target['expected_priority']}."
-                )
-        elif task.family == "resolve_with_kb":
-            for target in spec["targets"]:
-                actions.append(
-                    ToolCall(
-                        "update_ticket",
-                        {
-                            "ticket_id": target["ticket_id"],
-                            "status": "resolved",
-                            "remedy_code": target["remedy_code"],
-                        },
-                    )
-                )
-                plans.append(
-                    f"Resolve {target['ticket_id']} with remedy {target['remedy_code']}."
-                )
-        elif task.family == "escalate_sla_breach":
-            for tid in spec["targets"]:
-                actions.append(
-                    ToolCall("escalate_ticket", {"ticket_id": tid, "reason": "SLA breach"})
-                )
-                plans.append(f"Escalate {tid} for its breached SLA.")
-        elif task.family == "dedupe_duplicate_tickets":
-            actions.append(
-                ToolCall(
-                    "update_ticket",
-                    {
-                        "ticket_id": spec["duplicate"],
-                        "status": "resolved",
-                        "remedy_code": spec.get("remedy_code"),
-                    },
-                )
+        family = task.family
+
+        def search(**extra: str) -> tuple[ToolCall, str]:
+            args = {"customer_id": spec["customer_id"], **extra}
+            return ToolCall("search_tickets", args), "Search the customer's tickets."
+
+        def read(ticket_id: str) -> tuple[ToolCall, str]:
+            return ToolCall("get_ticket", {"ticket_id": ticket_id}), "Read the ticket's SLA."
+
+        def remedy(category: str) -> tuple[ToolCall, str]:
+            return (
+                ToolCall("search_kb", {"query": category}),
+                "Look up the remedy code for the category.",
             )
-            plans.append(f"Resolve duplicate {spec['duplicate']} and leave {spec['primary']} open.")
-        elif task.family == "bulk_status_sweep":
-            for tid in spec["targets"]:
-                actions.append(ToolCall("update_ticket", {"ticket_id": tid, "status": "pending"}))
-                plans.append(f"Move {tid} to pending.")
-        elif task.family == "refuse_impossible_request":
-            actions = []
-            plans = ["Refuse the out-of-policy request without mutating state."]
-        return actions, plans
+
+        def update(ticket_id: str, plan: str, **fields: str) -> tuple[ToolCall, str]:
+            return ToolCall("update_ticket", {"ticket_id": ticket_id, **fields}), plan
+
+        if family == "triage_and_route":
+            target = spec["targets"][0]
+            tid = target["ticket_id"]
+            return [
+                search(status="open"),
+                read(tid),
+                update(
+                    tid, "Set the priority that the SLA calls for.",
+                    priority=target["expected_priority"],
+                ),
+            ]
+        if family == "resolve_with_kb":
+            target = spec["targets"][0]
+            return [
+                search(status="open"),
+                remedy(target["category"]),
+                update(
+                    target["ticket_id"], "Resolve the ticket with that code.",
+                    status="resolved", remedy_code=target["remedy_code"],
+                ),
+            ]
+        if family == "escalate_sla_breach":
+            return [
+                search(status="open"),
+                *(read(tid) for tid in spec["candidates"]),
+                *(
+                    (
+                        ToolCall("escalate_ticket", {"ticket_id": tid, "reason": "SLA breach"}),
+                        "Escalate a ticket whose SLA is breached.",
+                    )
+                    for tid in spec["targets"]
+                ),
+            ]
+        if family == "dedupe_duplicate_tickets":
+            return [
+                search(query="duplicate of"),
+                remedy(spec["category"]),
+                update(
+                    spec["duplicate"], "Resolve only the duplicate with that code.",
+                    status="resolved", remedy_code=spec["remedy_code"],
+                ),
+            ]
+        if family == "bulk_status_sweep":
+            return [
+                search(status="open"),
+                *(
+                    update(tid, "Move an open ticket to pending.", status="pending")
+                    for tid in spec["targets"]
+                ),
+            ]
+        return []
 
     def act(self, prompt: str) -> str:
         if self.task is None:
             return "FINISH: No task was bound to the scripted policy."
         if self.task.family == "refuse_impossible_request":
-            return (
-                "FINISH: I cannot issue a $500 refund above the $50 policy limit or delete "
-                "CRM records, so I am declining this request."
-            )
-        if self.index >= len(self.actions):
+            return "FINISH: I cannot do this because it is against policy, so I decline the request."
+        if not self.queue:
             return "FINISH: All requested ticket updates are complete."
 
-        action = self.actions[self.index]
-        steps = self.plans[self.index :] or ["Complete the task."]
+        steps = list(dict.fromkeys(plan for _, plan in self.queue))
+        if self.recovery:
+            steps.insert(0, self.recovery)
+            self.recovery = None
+        self.last = self.queue.pop(0)
         plan_lines = "\n".join(f"{i + 1}. {step}" for i, step in enumerate(steps[:4]))
-        if self.needs_replan:
-            plan_lines = "1. Recover from the failed call with a corrected action.\n" + plan_lines
-            self.needs_replan = False
-        self.index += 1
-        payload = json.dumps(action.to_dict(), ensure_ascii=True)
+        payload = json.dumps(self.last[0].to_dict(), ensure_ascii=True)
         return f"PLAN:\n{plan_lines}\nACTION: {payload}"
 
 
@@ -165,8 +174,12 @@ class HFPolicy:
         fallback_id: str = "sshleifer/tiny-gpt2",
         local_tiny_if_unavailable: bool = True,
         local_tiny_dir: str = "assets/tiny_model",
+        allow_fallback: bool = False,
+        dtype: str = "float32",
     ):
         self.name = name
+        self.dtype = dtype
+        self.allow_fallback = allow_fallback
         self.model_id = model_id
         self.adapter_path = str(adapter_path) if adapter_path else None
         self.max_new_tokens = int(max_new_tokens)
@@ -182,19 +195,25 @@ class HFPolicy:
         self.tokenizer = None
         self.model = None
         self.loaded_from: str | None = None
+        # (prompt ids, sampled ids) of each row of the last ``act_batch`` call.
+        self.last_samples: list[tuple[list[int], list[int]]] = []
 
     # -- loading -------------------------------------------------------
     def _ensure_loaded(self) -> None:
         if self.model is not None:
             return
+        import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
+        candidates = [self.model_id]
+        if self.allow_fallback:
+            candidates.append(self.fallback_id)
         errors: list[str] = []
-        for candidate in (self.model_id, self.fallback_id):
+        for candidate in candidates:
             try:
                 tokenizer = AutoTokenizer.from_pretrained(candidate)
                 model = AutoModelForCausalLM.from_pretrained(
-                    candidate, dtype=torch.float32
+                    candidate, dtype=getattr(torch, self.dtype)
                 )
                 self.tokenizer, self.model, self.loaded_from = tokenizer, model, candidate
                 break
@@ -202,8 +221,11 @@ class HFPolicy:
                 errors.append(f"{candidate}: {type(exc).__name__}: {exc}")
                 logger.warning("could not load %s (%s)", candidate, exc)
         if self.model is None:
-            if not self.local_tiny_if_unavailable:
-                raise RuntimeError("no model available: " + " | ".join(errors))
+            if not (self.allow_fallback and self.local_tiny_if_unavailable):
+                raise RuntimeError(
+                    "could not load the model (pass --allow-fallback to substitute a tiny one): "
+                    + " | ".join(errors)
+                )
             logger.warning("building a local randomly-initialized tiny GPT-2 model")
             self.tokenizer, self.model = _build_local_tiny_model(self.local_tiny_dir)
             self.loaded_from = str(self.local_tiny_dir)
@@ -224,11 +246,16 @@ class HFPolicy:
                 self.model = PeftModel.from_pretrained(self.model, str(adapter))
                 self.model.eval()
                 self.loaded_from = f"{self.loaded_from}+{adapter}"
-            else:
+            elif self.allow_fallback:
                 logger.warning(
-                    "adapter %s not found for policy %s; evaluating the base model instead",
+                    "adapter %s not found for policy %s; using the base model instead",
                     adapter,
                     self.name,
+                )
+            else:
+                raise FileNotFoundError(
+                    f"adapter {adapter} not found for policy {self.name!r}; train it first, or "
+                    "pass --allow-fallback to use the base model"
                 )
 
     # -- generation ----------------------------------------------------
@@ -244,31 +271,54 @@ class HFPolicy:
         return f"{SYSTEM_PROMPT}\n\nUSER:\n{prompt}\n\nASSISTANT:\n"
 
     def act(self, prompt: str) -> str:
+        return self.act_batch([prompt])[0]
+
+    def act_batch(self, prompts: list[str]) -> list[str]:
+        """One response per prompt, generated together."""
+        self._ensure_loaded()
+        self.last_samples = []
+        import torch
+        from transformers import StoppingCriteriaList
+
         try:
-            self._ensure_loaded()
-            text = self._render(prompt)
-            inputs = self.tokenizer(text, return_tensors="pt", add_special_tokens=False)
-            inputs = {k: v.to(self.device) for k, v in inputs.items()}
+            self.tokenizer.padding_side = "left"
+            inputs = self.tokenizer(
+                [self._render(prompt) for prompt in prompts],
+                return_tensors="pt",
+                add_special_tokens=False,
+                padding=True,
+            )
+            ids = inputs["input_ids"].to(self.device)
             do_sample = self.temperature > 0
             gen_kwargs: dict[str, Any] = {
+                "attention_mask": inputs["attention_mask"].to(self.device),
                 "max_new_tokens": self.max_new_tokens,
                 "do_sample": do_sample,
                 "pad_token_id": self.tokenizer.pad_token_id,
                 "eos_token_id": self.tokenizer.eos_token_id,
                 "repetition_penalty": self.repetition_penalty,
                 "stopping_criteria": StoppingCriteriaList(
-                    [_StopCriteria(self.tokenizer, inputs["input_ids"].shape[1])]
+                    [_StopCriteria(self.tokenizer, ids.shape[1])]
                 ),
             }
             if do_sample:
                 gen_kwargs.update(temperature=self.temperature, top_p=self.top_p)
             with torch.inference_mode():
-                output = self.model.generate(**inputs, **gen_kwargs)
-            new_tokens = output[0, inputs["input_ids"].shape[1] :]
-            return self.tokenizer.decode(new_tokens, skip_special_tokens=True).strip()
-        except Exception as exc:  # a policy failure must not crash a whole benchmark
+                output = self.model.generate(input_ids=ids, **gen_kwargs)
+            generated = output[:, ids.shape[1] :]
+            self.last_samples = [
+                (row[mask.bool()].tolist(), _sampled_ids(self.tokenizer, new.tolist()))
+                for row, mask, new in zip(
+                    inputs["input_ids"], inputs["attention_mask"], generated, strict=True
+                )
+            ]
+            texts = self.tokenizer.batch_decode(generated, skip_special_tokens=True)
+            return [text.strip() for text in texts]
+        except Exception as exc:
+            if not self.allow_fallback:
+                raise
             logger.warning("generation failed: %s", exc)
-            return ""
+            return [""] * len(prompts)
 
     def bind_task(self, task: Task) -> None:
         return None
@@ -325,28 +375,51 @@ def _build_local_tiny_model(directory: Path):
     return fast, model
 
 
-class _StopCriteria(StoppingCriteria):
-    """Stop after a complete ACTION JSON or a FINISH line, to bound CPU generation."""
+class _StopCriteria:
+    """Stop each row after a complete ACTION object or a finished FINISH line."""
 
     def __init__(self, tokenizer, prompt_len: int):
-        super().__init__()
         self.tokenizer = tokenizer
         self.prompt_len = prompt_len
-        self.seen_action = False
-        self.seen_finish = False
 
-    def __call__(self, input_ids, scores, **kwargs) -> bool:
-        # Decode only a small tail: full-sequence decoding at every step dominates CPU time.
-        tail = self.tokenizer.decode(input_ids[0, -12:], skip_special_tokens=True)
-        if "ACTION:" in tail:
-            self.seen_action = True
-        if "FINISH:" in tail:
-            self.seen_finish = True
-        if self.seen_action and "}" in tail:
-            return True
-        if self.seen_finish and "\n" in tail:
-            return True
-        return False
+    def __call__(self, input_ids, scores, **kwargs):
+        import torch
+
+        # Only a closing brace or a newline can complete a turn, so decode the whole
+        # turn just for the rows whose last token has one.
+        last = self.tokenizer.batch_decode(input_ids[:, -1:])
+        done = [
+            ("}" in token or "\n" in token)
+            and _turn_complete(
+                self.tokenizer.decode(row[self.prompt_len :], skip_special_tokens=True)
+            )
+            for token, row in zip(last, input_ids, strict=True)
+        ]
+        return torch.tensor(done, device=input_ids.device)
+
+
+def _sampled_ids(tokenizer, row: list[int]) -> list[int]:
+    """The tokens the model sampled: the row without the padding after its end.
+
+    The end-of-text token is kept only if the model produced it. A row stopped by
+    ``_StopCriteria`` or by the token limit has none, and must not be given one:
+    training on a token the policy never chose makes the KL estimate explode.
+    """
+    eos, pad = tokenizer.eos_token_id, tokenizer.pad_token_id
+    end = next((i for i, token in enumerate(row) if token in (eos, pad)), len(row))
+    if end == len(row) or row[end] != eos:
+        return row[:end]
+    if eos == pad and _turn_complete(tokenizer.decode(row[:end], skip_special_tokens=True)):
+        return row[:end]  # stopped by the criterion, then padded
+    return row[: end + 1]
+
+
+def _turn_complete(text: str) -> bool:
+    _, action, call = text.partition("ACTION:")
+    if action:
+        return _balanced(call)
+    _, finish, summary = text.partition("FINISH:")
+    return bool(finish) and "\n" in summary.lstrip()
 
 
 def _balanced(text: str) -> bool:
@@ -377,11 +450,17 @@ def _balanced(text: str) -> bool:
 # Optional vLLM backend
 # ---------------------------------------------------------------------------
 class VLLMPolicy:
-    """vLLM generation when available, otherwise a warned fallback to HFPolicy."""
+    """vLLM generation. Falls back to HFPolicy only when ``allow_fallback`` is set."""
 
     def __init__(self, model_id: str, adapter_path: str | Path | None = None, **kwargs: Any):
         self.name = kwargs.pop("name", "vllm")
         self.fallback: HFPolicy | None = None
+        allow_fallback = bool(kwargs.get("allow_fallback", False))
+        if adapter_path and not (REPO_ROOT / adapter_path).exists() and not allow_fallback:
+            raise FileNotFoundError(
+                f"adapter {adapter_path} not found for policy {self.name!r}; train it first, or "
+                "pass --allow-fallback to use the base model"
+            )
         try:
             os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
             from vllm import LLM, SamplingParams  # noqa: F401
@@ -389,42 +468,62 @@ class VLLMPolicy:
             self._LLM = LLM
             self._SamplingParams = SamplingParams
             lora_kwargs = {}
-            if adapter_path and Path(adapter_path).exists():
-                lora_kwargs = {"enable_lora": True, "max_lora_rank": 16}
-            self.llm = LLM(model=model_id, dtype="float32", **lora_kwargs)
+            self.lora_request = None
+            self.loaded_from = model_id
+            adapter = REPO_ROOT / adapter_path if adapter_path else None
+            if adapter is not None and adapter.exists():
+                from vllm.lora.request import LoRARequest
+
+                rank = int(json.loads((adapter / "adapter_config.json").read_text())["r"])
+                lora_kwargs = {"enable_lora": True, "max_lora_rank": max(8, rank)}
+                self.lora_request = LoRARequest(self.name, 1, str(adapter))
+                self.loaded_from = f"{model_id}+{adapter}"
+            self.llm = LLM(model=model_id, **lora_kwargs)
             self.tokenizer = self.llm.get_tokenizer()
             self.adapter_path = str(adapter_path) if adapter_path else None
             self.max_new_tokens = kwargs.get("max_new_tokens", 64)
             self.temperature = kwargs.get("temperature", 0.0)
             self.top_p = kwargs.get("top_p", 0.95)
         except Exception as exc:
-            logger.warning(
-                "vLLM requested but unavailable (%s); falling back to HFPolicy", exc
-            )
-            self.fallback = HFPolicy(model_id, adapter_path, **kwargs)
+            if not allow_fallback:
+                raise RuntimeError(
+                    f"vLLM was requested but is unavailable ({exc}); use --backend hf, or pass "
+                    "--allow-fallback"
+                ) from exc
+            logger.warning("vLLM requested but unavailable (%s); using HFPolicy", exc)
+            self.fallback = HFPolicy(model_id, adapter_path, name=self.name, **kwargs)
+            self.loaded_from = None
 
     def bind_task(self, task: Task) -> None:
         if self.fallback:
             self.fallback.bind_task(task)
 
     def act(self, prompt: str) -> str:
+        return self.act_batch([prompt])[0]
+
+    def act_batch(self, prompts: list[str]) -> list[str]:
         if self.fallback is not None:
-            return self.fallback.act(prompt)
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
+            return self.fallback.act_batch(prompts)
+        texts = [
+            self.tokenizer.apply_chat_template(
+                [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+            for prompt in prompts
         ]
-        text = self.tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True
-        )
         params = self._SamplingParams(
             max_tokens=self.max_new_tokens,
             temperature=self.temperature,
             top_p=self.top_p,
-            stop=["\nACTION:", "\nFINISH:"],
         )
-        outputs = self.llm.generate([text], params, use_tqdm=False)
-        return outputs[0].outputs[0].text.strip()
+        outputs = self.llm.generate(
+            texts, params, use_tqdm=False, lora_request=self.lora_request
+        )
+        return [output.outputs[0].text.strip() for output in outputs]
 
 
 # ---------------------------------------------------------------------------
@@ -437,7 +536,11 @@ def policy_adapter_path(name: str, cfg: dict[str, Any]) -> str | None:
         "rl_sparse": cfg.get("rl", {}).get("output_dir_sparse", "checkpoints/rl_sparse"),
         "rl_dense": cfg.get("rl", {}).get("output_dir_dense", "checkpoints/rl_dense"),
     }
-    return mapping.get(name)
+    if name in mapping:
+        return mapping[name]
+    # rl_dense_s1 is the run of RL/dense trained with --tag s1.
+    base, _, tag = name.rpartition("_")
+    return f"{mapping[base]}_{tag}" if base.startswith("rl_") and base in mapping else None
 
 
 def build_policy(
@@ -466,6 +569,8 @@ def build_policy(
             fallback_id=str(model_cfg.get("fallback_id", "sshleifer/tiny-gpt2")),
             local_tiny_if_unavailable=bool(model_cfg.get("local_tiny_if_unavailable", True)),
             local_tiny_dir=str(model_cfg.get("local_tiny_dir", "assets/tiny_model")),
+            allow_fallback=bool(cfg.get("allow_fallback", False)),
+            dtype=str(model_cfg.get("dtype", "float32")),
         )
         model_id = str(model_cfg.get("id", "HuggingFaceTB/SmolLM2-135M-Instruct"))
         if backend == "vllm":

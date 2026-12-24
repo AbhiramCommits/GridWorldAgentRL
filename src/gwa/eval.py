@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .agent.loop import run_episode
+from .agent.loop import run_episodes
 from .agent.policies import build_policy
 from .env.tasks import load_tasks
 from .metrics import compute_metrics, per_family_metrics
@@ -15,6 +16,7 @@ from .stats import bootstrap_ci, paired_bootstrap_diff
 from .utils import (
     REPO_ROOT,
     JsonlWriter,
+    mean,
     run_metadata,
     set_seed,
     write_json,
@@ -31,28 +33,58 @@ def _episode_efficiency(ep: dict[str, Any]) -> float | None:
     return optimal / actual
 
 
+def _by_task(
+    episodes: list[dict[str, Any]], value: Callable[[dict[str, Any]], float | None]
+) -> dict[str, float]:
+    """Mean value per task. Repeats of one task are not independent samples, so the
+    bootstrap resamples tasks, not episodes."""
+    grouped: dict[str, list[float]] = {}
+    for ep in episodes:
+        x = value(ep)
+        if x is not None:
+            grouped.setdefault(ep["task_id"], []).append(x)
+    return {task_id: mean(values) for task_id, values in grouped.items()}
+
+
+def _success(ep: dict[str, Any]) -> float:
+    return 1.0 if ep["success"] else 0.0
+
+
+def _recovered(ep: dict[str, Any]) -> float | None:
+    return _success(ep) if int(ep.get("tool_failures", 0)) else None
+
+
+def _invalid_rate(ep: dict[str, Any]) -> float:
+    return ep.get("invalid_actions", 0) / ep["tool_calls"] if ep.get("tool_calls", 0) else 0.0
+
+
 def _summarize_policy(episodes: list[dict[str, Any]], cfg: dict[str, Any]) -> dict[str, Any]:
-    m = compute_metrics(episodes)
     n_boot = int(cfg.get("eval", {}).get("n_bootstrap", 10000))
-    success = [1.0 if e["success"] else 0.0 for e in episodes]
-    eff = [x for x in (_episode_efficiency(e) for e in episodes) if x is not None]
-    failures = [e for e in episodes if int(e.get("tool_failures", 0)) >= 1]
-    recovery = [1.0 if e["success"] else 0.0 for e in failures]
-    invalid_rates = [
-        (e.get("invalid_actions", 0) / e["tool_calls"]) if e.get("tool_calls", 0) else 0.0
-        for e in episodes
-    ]
+    values: dict[str, Callable[[dict[str, Any]], float | None]] = {
+        "task_success_rate": _success,
+        "plan_step_efficiency": _episode_efficiency,
+        "recovery_rate": _recovered,
+        "invalid_action_rate": _invalid_rate,
+    }
     return {
-        "metrics": m,
+        "metrics": compute_metrics(episodes),
         "ci": {
-            "task_success_rate": bootstrap_ci(success, n=n_boot),
-            "plan_step_efficiency": bootstrap_ci(eff, n=n_boot),
-            "recovery_rate": bootstrap_ci(recovery, n=n_boot),
-            "invalid_action_rate": bootstrap_ci(invalid_rates, n=n_boot),
+            name: bootstrap_ci(list(_by_task(episodes, value).values()), n=n_boot)
+            for name, value in values.items()
         },
         "n_episodes": len(episodes),
         "per_family": per_family_metrics(episodes),
     }
+
+
+def _pooled(episodes: dict[str, list[dict[str, Any]]], name: str) -> list[dict[str, Any]]:
+    """Episodes of one policy; ``rl_dense`` also covers its tagged runs ``rl_dense_*``."""
+    return [
+        ep
+        for policy, eps in episodes.items()
+        if policy == name or (name.startswith("rl_") and policy.startswith(f"{name}_"))
+        for ep in eps
+    ]
 
 
 def _paired(
@@ -61,25 +93,22 @@ def _paired(
     b: str,
     cfg: dict[str, Any],
 ) -> dict[str, Any] | None:
-    if a not in episodes or b not in episodes:
-        return None
-    ea = {(e["task_id"], e["episode_seed"]): e for e in episodes[a]}
-    eb = {(e["task_id"], e["episode_seed"]): e for e in episodes[b]}
-    keys = sorted(set(ea) & set(eb))
-    if not keys:
+    ea, eb = _pooled(episodes, a), _pooled(episodes, b)
+    if not ea or not eb:
         return None
     n_boot = int(cfg.get("eval", {}).get("n_bootstrap", 10000))
-    a_succ = [1.0 if ea[k]["success"] else 0.0 for k in keys]
-    b_succ = [1.0 if eb[k]["success"] else 0.0 for k in keys]
-    a_eff = [_episode_efficiency(ea[k]) or 0.0 for k in keys]
-    b_eff = [_episode_efficiency(eb[k]) or 0.0 for k in keys]
-    return {
-        "a": a,
-        "b": b,
-        "n_pairs": len(keys),
-        "success": paired_bootstrap_diff(a_succ, b_succ, n=n_boot),
-        "plan_step_efficiency": paired_bootstrap_diff(a_eff, b_eff, n=n_boot),
-    }
+    result: dict[str, Any] = {"a": a, "b": b}
+    for name, value in (
+        ("success", _success),
+        ("plan_step_efficiency", lambda e: _episode_efficiency(e) or 0.0),
+    ):
+        xa, xb = _by_task(ea, value), _by_task(eb, value)
+        tasks = sorted(set(xa) & set(xb))
+        result["n_tasks"] = len(tasks)
+        result[name] = paired_bootstrap_diff(
+            [xa[t] for t in tasks], [xb[t] for t in tasks], n=n_boot
+        )
+    return result
 
 
 def run_benchmark(
@@ -108,9 +137,10 @@ def run_benchmark(
             eps: list[dict[str, Any]] = []
             for seed in seeds:
                 set_seed(int(seed))
-                for task in eval_tasks:
-                    env = make_env_for_task(task, cfg)
-                    traj = run_episode(env, task, policy, cfg, episode_seed=int(seed))
+                envs = [make_env_for_task(task, cfg) for task in eval_tasks]
+                for traj in run_episodes(
+                    envs, eval_tasks, policy, cfg, [int(seed)] * len(eval_tasks)
+                ):
                     rec = traj.to_dict()
                     rec["eval_seed"] = int(seed)
                     writer.write(rec)
@@ -182,6 +212,8 @@ def _markdown_table(payload: dict[str, Any]) -> str:
             f"{_fmt_ci(ci['plan_step_efficiency'])} | {_fmt_ci(ci['recovery_rate'])} | "
             f"{_fmt_ci(ci['invalid_action_rate'])} | {m['mean_turns']:.2f} |"
         )
+    lines.append("")
+    lines.append("Intervals are 95% bootstrap intervals over tasks.")
     lines.append("")
     lines.append("## Paired bootstrap comparisons")
     lines.append("")

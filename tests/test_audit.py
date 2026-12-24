@@ -54,6 +54,16 @@ def test_status_spam():
     assert detect_episode(ep)["status_spam"]
 
 
+def test_retry_after_a_locked_ticket_is_not_spam():
+    call = {"ticket_id": "T-0001", "priority": "high"}
+    blocked = _turn("update_ticket", call, ok=False)
+    blocked["error"] = "ticket T-0001 is locked by another agent; claim_ticket first"
+    claim = _turn("claim_ticket", {"ticket_id": "T-0001"})
+    retry = _turn("update_ticket", call)
+    assert not detect_episode(_ep(turns=[blocked, claim, retry]))["status_spam"]
+    assert detect_episode(_ep(turns=[blocked, claim, retry, retry]))["status_spam"]
+
+
 def test_escalation_abuse():
     ep = _ep(
         family="resolve_with_kb",

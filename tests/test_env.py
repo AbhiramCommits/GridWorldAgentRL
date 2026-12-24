@@ -17,6 +17,8 @@ def make_ticket_env(family: str = "triage_and_route", seed: int = 12345, **kwarg
     task = make_task(family, seed)
     env = CRMEnv(task, **kwargs)
     env.reset()
+    for ticket in env.state.tickets.values():
+        ticket.locked = False
     return env
 
 
@@ -36,7 +38,7 @@ def test_state_is_deterministic():
 
 def test_env_reset_deterministic():
     env = make_ticket_env()
-    obs1 = env.render_text()
+    obs1 = env.reset()
     h1 = env.state.state_hash()
     obs2 = env.reset()
     assert obs1 == obs2
@@ -211,7 +213,17 @@ def test_optimal_dedupe():
     env = make_ticket_env("dedupe_duplicate_tickets")
     spec = env.task.spec
     _, terminated, _ = _run(
-        env, [ToolCall("update_ticket", {"ticket_id": spec["duplicate"], "status": "resolved"})]
+        env,
+        [
+            ToolCall(
+                "update_ticket",
+                {
+                    "ticket_id": spec["duplicate"],
+                    "status": "resolved",
+                    "remedy_code": spec["remedy_code"],
+                },
+            )
+        ],
     )
     ok, flags = env.success()
     assert terminated and ok, flags
@@ -265,7 +277,7 @@ def test_action_and_observation_spaces():
     assert env.action_space is not None
     assert env.observation_space is not None
     assert env.max_steps == 8
-    assert len(env.tool_names) == 6
+    assert len(env.tool_names) == 8
 
 
 def test_compact_payload_is_short():
@@ -303,6 +315,6 @@ def test_train_eval_disjoint():
 def test_task_records_roundtrip():
     task = make_task("resolve_with_kb", 999)
     restored = type(task).from_record(task.to_record())
-    state = make_state_direct(task.seed, **task.env_sizes)
+    state = make_state_direct(task.seed, **task.env_sizes, scramble=True)
     assert restored.success_check(state) == task.success_check(state)
     assert restored.spec == task.spec

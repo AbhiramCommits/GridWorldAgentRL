@@ -21,7 +21,8 @@ env:
   n_customers: 8
   n_tickets: 20
   n_articles: 10
-  max_steps: 8
+  # The longest generated task needs 8 calls.
+  max_steps: 10
   reward_mode: dense
 
 reward:
@@ -47,6 +48,7 @@ data:
   sft_out: data/sft.jsonl
   prefs_out: data/prefs.jsonl
   prefs_n_tasks: 18
+  prefs_max_pairs: 32
 
 sft:
   max_steps: 40
@@ -54,7 +56,7 @@ sft:
   grad_accum: 1
   lr: 5.0e-4
   epochs: 1
-  max_length: 768
+  max_length: 1536
   lora_r: 8
   lora_alpha: 16
   lora_dropout: 0.05
@@ -68,8 +70,7 @@ dpo:
   lr: 5.0e-5
   precompute_ref_log_probs: true
   beta: 0.1
-  max_length: 768
-  max_prompt_length: 640
+  max_length: 1536
   lora_r: 8
   lora_alpha: 16
   lora_dropout: 0.05
@@ -86,7 +87,7 @@ rl:
   temperature: 0.9
   top_p: 0.95
   max_new_tokens: 96
-  max_turns: 6
+  max_turns: 12
   train_tasks: 8
   logging_steps: 1
   output_dir_sparse: checkpoints/rl_sparse
@@ -96,7 +97,7 @@ rl:
   init_from_sft: true
 
 eval:
-  max_turns: 6
+  max_turns: 12
   max_new_tokens: 96
   temperature: 0.2
   top_p: 0.95
@@ -105,7 +106,9 @@ eval:
 
 rollout:
   n_per_task: 1
-  max_turns: 6
+  max_turns: 12
+  # Episodes generated together. Above 1, sampling depends on the batch.
+  batch_size: 1
 
 profiles:
   smoke:
@@ -124,9 +127,9 @@ profiles:
       max_steps: 6
       group_size: 2
       train_tasks: 8
-      max_turns: 6
+      max_turns: 12
     eval:
-      max_turns: 6
+      max_turns: 12
   default:
     data:
       n_train: 18
@@ -155,3 +158,40 @@ profiles:
       max_steps: 40
       group_size: 4
       train_tasks: 18
+  # One 24 GB GPU. RL trains three seeds per reward mode; see `make gpu`.
+  gpu:
+    model:
+      id: Qwen/Qwen2.5-0.5B-Instruct
+      dtype: bfloat16
+      device: cuda
+      repetition_penalty: 1.0
+    data:
+      n_train: 600
+      n_eval: 60
+      eval_seeds: [0, 1, 2]
+      prefs_n_tasks: 300
+      prefs_max_pairs: 600
+    sft:
+      max_steps: 300
+      batch_size: 16
+      lr: 2.0e-4
+      lora_r: 16
+      logging_steps: 10
+    dpo:
+      max_steps: 150
+      batch_size: 8
+      grad_accum: 1
+      lora_r: 16
+      logging_steps: 10
+    rl:
+      max_steps: 200
+      batch_size: 32
+      group_size: 8
+      train_tasks: 200
+      # Without it one run needs more than 24 GB; the gradients are the same.
+      gradient_checkpointing: true
+    eval:
+      policies: [base, sft, dpo, rl_sparse_s0, rl_sparse_s1, rl_sparse_s2,
+                 rl_dense_s0, rl_dense_s1, rl_dense_s2, scripted]
+    rollout:
+      batch_size: 64

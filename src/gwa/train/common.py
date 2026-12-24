@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ def _candidate_ids(cfg: dict[str, Any]) -> list[str]:
     model_cfg = cfg.get("model", {})
     ids = [str(model_cfg.get("id", "HuggingFaceTB/SmolLM2-135M-Instruct"))]
     fallback = model_cfg.get("fallback_id")
-    if fallback:
+    if fallback and cfg.get("allow_fallback"):
         ids.append(str(fallback))
     return ids
 
@@ -37,6 +38,11 @@ def load_tokenizer(cfg: dict[str, Any]):
         except Exception as exc:
             errors.append(str(exc))
             logger.warning("tokenizer load failed for %s: %s", candidate, exc)
+    if not cfg.get("allow_fallback"):
+        raise RuntimeError(
+            "could not load the tokenizer (pass --allow-fallback to substitute a tiny one): "
+            + " | ".join(errors)
+        )
     local_tiny = REPO_ROOT / str(cfg.get("model", {}).get("local_tiny_dir", "assets/tiny_model"))
     tokenizer_dir = local_tiny.parent / "tiny_tokenizer"
     if not tokenizer_dir.exists() and cfg.get("model", {}).get("local_tiny_if_unavailable", True):
@@ -54,7 +60,7 @@ def load_tokenizer(cfg: dict[str, Any]):
 def load_base_model(cfg: dict[str, Any], tokenizer):
     from transformers import AutoModelForCausalLM
 
-    dtype = torch.float32
+    dtype = getattr(torch, str(cfg.get("model", {}).get("dtype", "float32")))
     errors = []
     for candidate in _candidate_ids(cfg):
         try:
@@ -65,11 +71,26 @@ def load_base_model(cfg: dict[str, Any], tokenizer):
             errors.append(str(exc))
             logger.warning("model load failed for %s: %s", candidate, exc)
     local_tiny = REPO_ROOT / str(cfg.get("model", {}).get("local_tiny_dir", "assets/tiny_model"))
-    if cfg.get("model", {}).get("local_tiny_if_unavailable", True):
+    if cfg.get("allow_fallback") and cfg.get("model", {}).get("local_tiny_if_unavailable", True):
         logger.warning("using local randomly-initialized tiny GPT-2 (%s)", " | ".join(errors))
         tok, model = _build_local_tiny_model(local_tiny)
         return model
-    raise RuntimeError("no model could be loaded")
+    raise RuntimeError(
+        "could not load the model (pass --allow-fallback to substitute a tiny one): "
+        + " | ".join(errors)
+    )
+
+
+def device_args(cfg: dict[str, Any]) -> dict[str, bool]:
+    """Trainer arguments that follow from ``model.device`` and ``model.dtype``."""
+    model_cfg = cfg.get("model", {})
+    cpu = str(model_cfg.get("device", "cpu")) == "cpu"
+    return {"use_cpu": cpu, "bf16": not cpu and model_cfg.get("dtype") == "bfloat16"}
+
+
+def adapter_sha256(directory: Path) -> str:
+    """Hash of the saved adapter weights, to tie results to a checkpoint."""
+    return hashlib.sha256((directory / "adapter_model.safetensors").read_bytes()).hexdigest()
 
 
 def render_prefix(tokenizer, user_content: str) -> str:
