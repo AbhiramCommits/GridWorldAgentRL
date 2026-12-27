@@ -8,12 +8,12 @@
   "group_size": 2,
   "beta": 0.04,
   "temperature": 0.9,
-  "init_adapter": "/Users/abhiramkasireddi/GridWorldAgentRL/checkpoints/sft",
-  "curve_path": "/Users/abhiramkasireddi/GridWorldAgentRL/results/rl_sparse_curve.jsonl",
+  "init_adapter": "checkpoints/sft",
+  "curve_path": "results/rl_sparse_curve.jsonl",
   "final_mean_reward": 0.0,
   "final_mean_kl": 0.00011248716327827424,
   "reward_collapsed": true,
-  "output_dir": "/Users/abhiramkasireddi/GridWorldAgentRL/checkpoints/rl_sparse",
+  "output_dir": "checkpoints/rl_sparse",
   "config": {
     "max_steps": 6,
     "batch_size": 2,
@@ -28,6 +28,6 @@
     "seed": 0,
     "model_id": "HuggingFaceTB/SmolLM2-135M-Instruct",
     "git_commit": "73ca634",
-    "config_path": "/Users/abhiramkasireddi/GridWorldAgentRL/configs/smoke.yaml"
+    "config_path": "configs/smoke.yaml"
   }
 }

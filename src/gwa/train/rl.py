@@ -31,7 +31,7 @@ from ..env.reward import episode_return
 from ..env.tasks import Task, load_tasks
 from ..env.tools import ToolCall  # noqa: F401  (documented action type)
 from ..rollout import make_env_for_task
-from ..utils import REPO_ROOT, ensure_parent, mean, run_metadata, set_seed, write_json
+from ..utils import REPO_ROOT, ensure_parent, mean, relative, run_metadata, set_seed, write_json
 from .common import (
     adapter_dir,
     adapter_sha256,
@@ -377,8 +377,8 @@ def run(cfg: dict[str, Any], mode: str) -> dict[str, Any]:
         "group_size": args.num_generations,
         "beta": args.beta,
         "temperature": args.temperature,
-        "init_adapter": init_path,
-        "curve_path": str(curve_path),
+        "init_adapter": relative(init_path),
+        "curve_path": relative(curve_path),
         "final_mean_reward": rewards[-1] if rewards else 0.0,
         "final_mean_kl": kls[-1] if kls else 0.0,
         "max_mean_kl": max(kls),
@@ -388,7 +388,7 @@ def run(cfg: dict[str, Any], mode: str) -> dict[str, Any]:
         "mean_group_reward_std": mean(r["group_reward_std"] for r in curve),
         "zero_advantage_fraction": mean(r["zero_advantage_fraction"] for r in curve),
         "learned_nothing": no_signal or change == 0.0,
-        "output_dir": str(out_dir),
+        "output_dir": relative(out_dir),
         "adapter_sha256": adapter_sha256(out_dir),
         "config": {
             "max_steps": args.max_steps,

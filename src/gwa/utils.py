@@ -91,10 +91,11 @@ def git_commit_hash(short: bool = True) -> str:
         return "unknown"
 
 
-def _relative(path: str | None) -> str | None:
+def relative(path: str | Path | None) -> str | None:
+    """The path as it is saved in results: relative to the repo when it is inside."""
     if path and REPO_ROOT in Path(path).parents:
         return str(Path(path).relative_to(REPO_ROOT))
-    return path
+    return str(path) if path else None
 
 
 def _device_name(device: str) -> str:
@@ -112,7 +113,7 @@ def run_metadata(cfg: dict[str, Any], **extra: Any) -> dict[str, Any]:
         "seed": cfg.get("seed"),
         "model_id": cfg.get("model", {}).get("id"),
         "git_commit": git_commit_hash(),
-        "config_path": _relative(cfg.get("config_path")),
+        "config_path": relative(cfg.get("config_path")),
         "device": _device_name(str(cfg.get("model", {}).get("device", "cpu"))),
     }
     meta.update(extra)

@@ -6,7 +6,7 @@ import time
 from typing import Any
 
 from ..data.build_sft import load_sft_records
-from ..utils import REPO_ROOT, run_metadata, set_seed, write_json
+from ..utils import REPO_ROOT, relative, run_metadata, set_seed, write_json
 from .common import (
     adapter_dir,
     adapter_sha256,
@@ -99,7 +99,7 @@ def run(cfg: dict[str, Any]) -> dict[str, Any]:
         "total_params": total,
         "trainable_fraction": round(trainable / max(1, total), 6),
         "loss_history": [h["loss"] for h in trainer.state.log_history if "loss" in h],
-        "output_dir": str(out_dir),
+        "output_dir": relative(out_dir),
         "adapter_sha256": adapter_sha256(out_dir),
         "config": {
             "max_steps": args.max_steps,
