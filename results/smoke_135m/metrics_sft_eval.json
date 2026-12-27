@@ -160,6 +160,6 @@
     "seed": 0,
     "model_id": "HuggingFaceTB/SmolLM2-135M-Instruct",
     "git_commit": "5bb655c",
-    "config_path": "/Users/abhiramkasireddi/GridWorldAgentRL/configs/smoke.yaml"
+    "config_path": "configs/smoke.yaml"
   }
 }
